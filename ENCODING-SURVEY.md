@@ -16,8 +16,9 @@ This draft evaluates additional encodings against deployed callers, existing lib
 | Base58, Base36, and Base62   | Exact size and stable output depend on the complete value.                               | Use bounded identifier parsers or a dedicated buffer-oriented radix library.                  | A caller has an unmet bounded or caller-workspace use case.                                     |
 | Framing and checksum formats | Acceptance depends on boundaries, metadata, or checksums.                                | Reuse existing payload codecs in the protocol adapter.                                        | An adapter with defined validation and partial-output behavior fills a downstream gap.          |
 | ECMA-426 source maps         | VLQ encodes integer deltas. Inline data URLs use standard Base64.                        | Keep VLQ in the source map library and reuse Base64 for the data URL.                         | A measured case for writing the outer payload directly to caller storage.                       |
+| W3C Trace Context            | Canonical IDs use fixed-width lowercase hex.                                             | Use the existing Base16 profile for IDs and keep header rules in the propagator.              | An SDK change passes conformance checks and helps a deployed workload.                          |
 
-The clearest local wins came from moving work at the caller boundary. Reusing an owned Claim 169 string removes one allocation. A lightweight Z85 decoder plus the existing binary options path shortened local CURVE setup. Batching MIME body writes saved sink calls with a measurable first-output tradeoff. The draft proposes no new public codec or API changes.
+The clearest local wins came from moving work at the caller boundary. Reusing an owned Claim 169 string removes one allocation. A lightweight Z85 decoder plus the existing binary options path shortened local CURVE setup. Batching MIME body writes saved sink calls with a measurable first-output tradeoff. The OpenTelemetry comparison isolated the cost of hex ID parsing from the allocation used to split the header. The draft proposes no new public codec or API changes.
 
 ## Evaluation process
 
@@ -618,6 +619,33 @@ An independent check with Node.js 24.1.0 used a version 3 map with one source na
 ### 3. Adoption decision
 
 Keep VLQ and mapping state in the source map library. Reuse the existing standard Base64 profile for the data URL body. The inspected helper builds the JSON, a Base64 string, and the final URL. A follow-up can compare that path with appending Base64 directly to the prefixed output string, using identical JSON bytes and measuring the complete URL construction. [oxc_sourcemap data URL](https://docs.rs/oxc_sourcemap/latest/src/oxc_sourcemap/sourcemap.rs.html#88-92) · [Bases caller-buffer and append APIs](bases/src/codec.rs)
+
+## W3C Trace Context
+
+### 1. Caller and wire format
+
+The W3C version 00 traceparent header carries a version, a trace ID, a parent span ID, and flags. The IDs occupy 32 and 16 lowercase hex characters respectively, decoding to exactly 16 and 8 bytes. The propagator remains responsible for header structure, version, flags, and the rule that an all-zero ID is invalid. The Rust OpenTelemetry SDK 0.33.1 collects the hyphen-separated fields in a Vec, then checks each ID for uppercase before parsing it as an integer. The existing strict lowercase Base16 profile can decode each canonical ID directly into its fixed-size array. [W3C Trace Context](https://www.w3.org/TR/trace-context/#traceparent-header) · [OpenTelemetry Rust SDK 0.33.1](https://docs.rs/crate/opentelemetry_sdk/0.33.1/source/src/propagation/trace_context.rs) · [Bases Base16 policies](bases/src/base16.rs)
+
+### 2. Compatibility and measurements
+
+A temporary SDK build tried strict Base16 first and fell back to the original parser on decode failure. This preserved acceptance of short IDs such as “00-1-2-01”, which the released SDK accepts and the W3C fixed widths exclude. A separate change took four fields directly from the split iterator and retained the original version check for extra fields. The preflight compared the resulting SpanContext with the unmodified release on the W3C example, 512 generated valid headers, 330 single-position substitutions of the example, and explicit checks including a zero parent ID, short IDs, and a future version with an extension. [W3C field widths](https://www.w3.org/TR/trace-context/#traceparent-header-field-values) · [OpenTelemetry Rust SDK 0.33.1](https://docs.rs/crate/opentelemetry_sdk/0.33.1/source/src/propagation/trace_context.rs)
+
+Four paths ran in the same release executable on an Intel Core i5-8279U with macOS 15.8.3 and Rust 1.100.0, thin LTO, and one codegen unit. Each path ran five batches of one million extractions with rotated peer order. A borrowed header carrier supplied the same inputs to every path. The timer covered SDK extraction from the carrier, creation of the resulting Context, and its drop. Network I/O and HTTP header parsing were outside the timed interval. Cells report the median and full range of batch elapsed time in milliseconds.
+
+| Path                                 | Traceparent only | With two tracestate members |
+| ------------------------------------ | ---------------- | --------------------------- |
+| Published OpenTelemetry SDK          | 411 [408–429]    | 1221 [1215–1244]            |
+| Bases for fixed-width hex IDs        | 293 [291–301]    | 1086 [1084–1163]            |
+| Split fields without a temporary Vec | 327 [325–371]    | 1141 [1134–1190]            |
+| Both changes                         | 211 [211–220]    | 1023 [1016–1053]            |
+
+The hex change alone reduced the batch median by about 29% for traceparent alone and 11% with the two tracestate members. The combined changes reduced the medians by about 49% and 16% respectively. These local SDK measurements show the effect of changing ID parsing separately from field splitting.
+
+To reproduce the input corpus, multiply each integer from 1 through 512 by the hexadecimal constant 9e3779b97f4a7c15 with 64-bit wrapping. Use the result as the span ID and concatenate it with its 29-bit left rotation to form the trace ID. Alternate flags 01 and 00. Cycle through the headers in order, first with an absent tracestate and then with “vendor1=opaqueValue1,vendor2=opaqueValue2”.
+
+### 3. Adoption decision
+
+Keep the version, flag, and ID validity rules in the propagator. The existing Base16 profile covers canonical IDs, and the original parse path can retain compatibility where required. Evaluate an SDK change against its own conformance tests and deployment workloads.
 
 ## Cryptographic use cases
 
