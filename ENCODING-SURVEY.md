@@ -1,13 +1,5 @@
 # Additional encoding survey
 
-**Draft PR title**
-
-docs: survey additional base encodings
-
-**Primary author** @patrickZWY
-
-**Co-author** Codex
-
 ## Summary
 
 This draft evaluates additional encodings against deployed callers, existing libraries, and Bases' byte-oriented sizing and streaming contracts. It records a minimal interoperability example for each recurring conflict and keeps the adoption decision next to the evidence. [Issue #8](https://github.com/fast/bases/issues/8) · [Bases architecture](bases/ARCHITECTURE.md)
