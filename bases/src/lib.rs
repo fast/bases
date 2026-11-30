@@ -63,9 +63,10 @@
 //! inherent methods directly without requiring trait imports, and implements the sealed [`Codec`]
 //! trait for generic callers.
 //!
-//! For the NSEC3 Next Hashed Owner Name field, use
+//! For the zone-file text of the NSEC3 Next Hashed Owner Name field, use
 //! `base32::Base32<base32::ExtendedHex, policy::Unpadded, policy::Lower, policy::Mixed>`
-//! for lowercase output and case-insensitive decoding. [RFC 5155 §3.3](https://www.rfc-editor.org/rfc/rfc5155.html#section-3.3)
+//! for lowercase output and case-insensitive decoding. DNS messages carry this field as a
+//! binary hash. [RFC 5155 §§3.2–3.3](https://www.rfc-editor.org/rfc/rfc5155.html#section-3.2)
 //!
 //! To decode both fully padded and unpadded Base32 or Base64 input, choose
 //! [`policy::PaddedOptional`] for padded output or [`policy::UnpaddedOptional`] for unpadded

@@ -29,12 +29,12 @@ assert_eq!(cursor, "aGVsbG8");
 
 ## Choose a profile
 
-| Task                                       | Profile                         | Format                                             |
-| ------------------------------------------ | ------------------------------- | -------------------------------------------------- |
-| Decode hexadecimal                         | `Base16Lower` or `Base16Upper`  | Accepts either letter case, including mixed case.  |
-| Match `hex::encode` output                 | `Base16Lower`                   | Lowercase hexadecimal.                             |
-| Read or write a [JWS][jws] Base64URL field | `Base64UrlUnpadded`             | URL-safe Base64 without padding.                   |
-| Read or write an [NSEC3][nsec3] hash       | [`Nsec3Hash`](#custom-profiles) | Unpadded Base32Hex with case-insensitive decoding. |
+| Task                                                | Profile                         | Format                                             |
+| --------------------------------------------------- | ------------------------------- | -------------------------------------------------- |
+| Decode hexadecimal                                  | `Base16Lower` or `Base16Upper`  | Accepts either letter case, including mixed case.  |
+| Match `hex::encode` output                          | `Base16Lower`                   | Lowercase hexadecimal.                             |
+| Read or write a [JWS][jws] Base64URL field          | `Base64UrlUnpadded`             | URL-safe Base64 without padding.                   |
+| Read or write an [NSEC3][nsec3] hash in a zone file | [`Nsec3Hash`](#custom-profiles) | Unpadded Base32Hex with case-insensitive decoding. |
 
 [jws]: https://www.rfc-editor.org/rfc/rfc7515.html#section-2
 [nsec3]: https://www.rfc-editor.org/rfc/rfc5155.html#section-3.3
@@ -43,7 +43,7 @@ The [profile reference](https://docs.rs/bases/latest/bases/#profiles) lists the 
 
 ### Custom profiles
 
-To combine your own policies, give a configurable type from `base16`, `base32`, or `base64` a local alias. The NSEC3 Next Hashed Owner Name field in zone files accepts either letter case. This example encodes the hash in lowercase. [RFC 5155 Appendix A](https://www.rfc-editor.org/rfc/rfc5155.html#appendix-A)
+To combine your own policies, give a configurable type from `base16`, `base32`, or `base64` a local alias. The NSEC3 Next Hashed Owner Name field accepts either letter case in zone-file text. In a DNS message, the field holds the binary hash. This example decodes a 20-byte SHA-1 hash from the zone file and encodes it in lowercase. [RFC 5155 §§3.2–3.3](https://www.rfc-editor.org/rfc/rfc5155.html#section-3.2) · [RFC 5155 Appendix A](https://www.rfc-editor.org/rfc/rfc5155.html#appendix-A)
 
 ```rust
 use bases::base32::Base32;
