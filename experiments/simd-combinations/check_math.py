@@ -1,4 +1,4 @@
-"""Check finite domains and bit placement for the seven changes in the branch."""
+"""Check finite domains and bit placement for the 7-optimization version."""
 
 
 def signed_byte(value):

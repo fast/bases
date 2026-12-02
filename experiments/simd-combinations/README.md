@@ -1,6 +1,6 @@
 # SIMD combination experiment
 
-This is a preliminary experiment on Base32 and Base64, based on fast/bases commit 197c8f89c20e38bcdf42d2041abb93805a0affea. The branch implements seven changes in the existing x86 kernels. The pull request gives the selection rationale and the full table of 33 individual candidates. The earlier 11-change combination is captured as data and includes changes that need a separate security review.
+This is a preliminary experiment on Base32 and Base64, based on fast/bases commit 197c8f89c20e38bcdf42d2041abb93805a0affea. The branch contains the 7-optimization version of the existing x86 kernels. The pull request gives the selection rationale and the full table of 33 individual candidates. The data also covers the earlier 11-optimization version. That version includes changes that need a separate security review.
 
 ## Reproduce
 
@@ -13,8 +13,8 @@ The benchmark rotates each variant through the timing order and discards one war
 
 ## Measurements
 
-- [Seven-change summary](data/reviewed-summary.tsv) and [paired measurements](data/reviewed-rounds.tsv.gz). Columns identify the run, CPU, profile, operation, buffer size, address offset, and first invalid byte when applicable. A fresh build was used for the second Intel Mac run.
+- [7-optimization summary](data/reviewed-summary.tsv) and [paired measurements](data/reviewed-rounds.tsv.gz). Columns identify the run, CPU, profile, operation, buffer size, address offset, and first invalid byte when applicable. A fresh build was used for the second Intel Mac run.
 - [Historical screening summary](data/historical-screen.tsv.gz). This includes the 33 single changes and 19 combinations from the first screen. [Candidate index](data/candidates.tsv) maps the names in that summary to the cases shown in the PR.
-- [Earlier combination and ablation summaries](data/earlier-combinations.tsv.gz). These include the high-throughput 11-change combination, the two short Base32 ablations that led to it, and the Base64 short-path and table ablations.
+- [Earlier combination and ablation summaries](data/earlier-combinations.tsv.gz). These include the high-throughput 11-optimization version, the two short Base32 ablations that led to it, and the Base64 short-path and table ablations.
 
 Input size is in original bytes, before encoding or after successful decoding. The rejection cases store the index of a mutated byte in the encoded input. Profile zero is the standard alphabet with default padding. Profile one uses Base32Hex or Base64 URL-safe, and Base64 profile three uses unpadded URL-safe. All cases in the PR tables use offset zero.
