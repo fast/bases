@@ -35,7 +35,7 @@ use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_madd_epi16;
 use x86_arch::_mm_maddubs_epi16;
 use x86_arch::_mm_movemask_epi8;
-use x86_arch::_mm_mulhi_epu16;
+use x86_arch::_mm_mulhrs_epi16;
 use x86_arch::_mm_mullo_epi16;
 use x86_arch::_mm_or_si128;
 use x86_arch::_mm_set1_epi8;
@@ -70,7 +70,7 @@ use x86_arch::_mm256_maddubs_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_movemask_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_mulhi_epu16;
+use x86_arch::_mm256_mulhrs_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_mullo_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -282,9 +282,11 @@ fn encode_128_consts<const URL_SAFE_ALPHABET: bool>() -> (
 ) {
     let shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     let mask0 = _mm_set1_epi32(0x0FC0_FC00);
-    let mul0 = _mm_set1_epi32(0x0400_0040);
+    let mul0 = _mm_set1_epi32(0x0200_0020);
     let mask1 = _mm_set1_epi32(0x003F_03F0);
-    let mul1 = _mm_set1_epi32(0x0100_0010);
+    // The masked low word is divisible by 16, so the extra 2^12 term
+    // contributes zero modulo 2^16 and preserves the low product.
+    let mul1 = _mm_set1_epi32(0x0100_1010);
     let c51 = _mm_set1_epi8(51);
     let c25 = _mm_set1_epi8(25);
     let offset_lut = if URL_SAFE_ALPHABET {
@@ -314,7 +316,12 @@ fn encode_chunk_12(
     offset_lut: __m128i,
 ) -> __m128i {
     let w = _mm_shuffle_epi8(raw, shuf);
-    let t0 = _mm_mulhi_epu16(_mm_and_si128(w, mask0), mul0);
+    // The masks make both products exact multiples of 2^15, so rounding
+    // changes nothing. A signed wrap contributes a multiple of 64.
+    let t0 = _mm_and_si128(
+        _mm_mulhrs_epi16(_mm_and_si128(w, mask0), mul0),
+        _mm_set1_epi32(0x003f_003f),
+    );
     let t1 = _mm_mullo_epi16(_mm_and_si128(w, mask1), mul1);
     let indices = _mm_or_si128(t0, t1);
     let result = _mm_subs_epu8(indices, c51);
@@ -396,7 +403,10 @@ fn encode_avx2<const URL_SAFE_ALPHABET: bool>(
             };
             let raw = _mm256_set_m128i(hi_raw, lo_raw);
             let w = _mm256_shuffle_epi8(raw, shuf);
-            let t0 = _mm256_mulhi_epu16(_mm256_and_si256(w, mask0), mul0);
+            let t0 = _mm256_and_si256(
+                _mm256_mulhrs_epi16(_mm256_and_si256(w, mask0), mul0),
+                _mm256_set1_epi32(0x003f_003f),
+            );
             let t1 = _mm256_mullo_epi16(_mm256_and_si256(w, mask1), mul1);
             let indices = _mm256_or_si256(t0, t1);
             let result = _mm256_subs_epu8(indices, c51);

@@ -29,7 +29,6 @@ use x86_arch::__m256i;
 use x86_arch::_mm_add_epi8;
 use x86_arch::_mm_and_si128;
 use x86_arch::_mm_cmpeq_epi8;
-use x86_arch::_mm_cmpgt_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm_cvtsi128_si32;
 use x86_arch::_mm_extract_epi16;
@@ -42,12 +41,11 @@ use x86_arch::_mm_mullo_epi16;
 use x86_arch::_mm_or_si128;
 use x86_arch::_mm_set1_epi8;
 use x86_arch::_mm_set1_epi16;
-use x86_arch::_mm_set1_epi32;
 use x86_arch::_mm_setr_epi8;
 use x86_arch::_mm_setr_epi16;
+use x86_arch::_mm_setr_epi32;
 use x86_arch::_mm_setzero_si128;
 use x86_arch::_mm_shuffle_epi8;
-use x86_arch::_mm_slli_epi64;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm_slli_si128;
 use x86_arch::_mm_srli_epi16;
@@ -56,16 +54,17 @@ use x86_arch::_mm_srli_epi64;
 use x86_arch::_mm_srli_si128;
 use x86_arch::_mm_storel_epi64;
 use x86_arch::_mm_storeu_si128;
+use x86_arch::_mm_subs_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_add_epi8;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_adds_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_and_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_castsi256_si128;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_cmpeq_epi8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_cmpgt_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_extracti128_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -74,6 +73,8 @@ use x86_arch::_mm256_loadu_si256;
 use x86_arch::_mm256_madd_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_maddubs_epi16;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_min_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_movemask_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -89,19 +90,21 @@ use x86_arch::_mm256_set1_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_set1_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_set1_epi32;
+use x86_arch::_mm256_setr_epi32;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_setzero_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_shuffle_epi8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_slli_epi64;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_srli_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_srli_epi64;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_storeu_si256;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_subs_epi8;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_subs_epu8;
 
 use crate::backend::base32::LO_MASK_HEX;
 use crate::backend::base32::LO_MASK_STD;
@@ -309,7 +312,6 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
     __m128i,
     __m128i,
     __m128i,
-    __m128i,
 ) {
     let w_shuf = _mm_setr_epi8(1, 0, 2, 1, 3, 2, 4, 3, 6, 5, 7, 6, 8, 7, 9, 8);
     let even_mask = _mm_setr_epi16(
@@ -322,8 +324,10 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
         0x0F80_u16 as i16,
         0x03E0_u16 as i16,
     );
+    // The mask makes each word a multiple of 2^(16 - log2(factor)).
+    // Adding the word to the product cannot change the high word.
     let even_mul = _mm_setr_epi16(
-        0x0020, 0x0080, 0x0200, 0x0800, 0x0020, 0x0080, 0x0200, 0x0800,
+        0x0021, 0x0081, 0x0201, 0x0801, 0x0021, 0x0081, 0x0201, 0x0801,
     );
     let odd_mask = _mm_setr_epi16(
         0x07C0, 0x01F0, 0x007C, 0x001F, 0x07C0, 0x01F0, 0x007C, 0x001F,
@@ -332,12 +336,36 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
         0x0004, 0x0010, 0x0040, 0x0100, 0x0004, 0x0010, 0x0040, 0x0100,
     );
 
-    let (thresh, base, diff) = if EXTENDED_HEX {
-        (9_i8, b'0' as i8, if UPPERCASE { 7_i8 } else { 39_i8 })
+    let letter = if UPPERCASE { b'A' as i8 } else { b'a' as i8 };
+    let (cutoff, offset_lut) = if EXTENDED_HEX {
+        (
+            10,
+            _mm_setr_epi8(
+                letter - 10,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+                48,
+            ),
+        )
     } else {
-        let base = if UPPERCASE { b'A' as i8 } else { b'a' as i8 };
-        let diff = 24_i8.wrapping_sub(base);
-        (25_i8, base, diff)
+        (
+            25,
+            _mm_setr_epi8(
+                letter, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24,
+            ),
+        )
     };
 
     (
@@ -346,33 +374,34 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
         even_mul,
         odd_mask,
         odd_mul,
-        _mm_set1_epi8(thresh),
-        _mm_set1_epi8(base),
-        _mm_set1_epi8(diff),
+        _mm_set1_epi8(cutoff),
+        offset_lut,
     )
 }
 
 #[inline]
 #[target_feature(enable = "ssse3")]
 #[allow(clippy::too_many_arguments)]
-fn encode_chunk_16(
+fn encode_chunk_16<const EXTENDED_HEX: bool>(
     raw: __m128i,
     w_shuf: __m128i,
     even_mask: __m128i,
     even_mul: __m128i,
     odd_mask: __m128i,
     odd_mul: __m128i,
-    thresh: __m128i,
-    base: __m128i,
-    diff: __m128i,
+    cutoff: __m128i,
+    offset_lut: __m128i,
 ) -> __m128i {
     let w = _mm_shuffle_epi8(raw, w_shuf);
     let even = _mm_mulhi_epu16(_mm_and_si128(w, even_mask), even_mul);
     let odd = _mm_mullo_epi16(_mm_and_si128(w, odd_mask), odd_mul);
     let indices = _mm_or_si128(even, odd);
-    let is_alt = _mm_cmpgt_epi8(indices, thresh);
-    let offset = _mm_add_epi8(base, _mm_and_si128(is_alt, diff));
-    _mm_add_epi8(indices, offset)
+    let key = if EXTENDED_HEX {
+        _mm_subs_epu8(cutoff, indices)
+    } else {
+        _mm_subs_epu8(indices, cutoff)
+    };
+    _mm_add_epi8(indices, _mm_shuffle_epi8(offset_lut, key))
 }
 
 #[cfg(not(target_feature = "avx2"))]
@@ -391,13 +420,13 @@ fn encode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
 
     let mut in_ptr = input.as_ptr();
     let mut out_ptr = output.as_mut_ptr().cast::<u8>();
-    let (w_shuf, even_mask, even_mul, odd_mask, odd_mul, thresh, base, diff) =
+    let (w_shuf, even_mask, even_mul, odd_mask, odd_mul, cutoff, offset_lut) =
         encode_128_consts::<EXTENDED_HEX, UPPERCASE>();
     for _ in 0..chunks {
         // SAFETY: `chunks > 0` guarantees `input.len() >= (chunks - 1) * 10 + 16`.
         let raw = unsafe { _mm_loadu_si128(in_ptr.cast()) };
-        let ascii = encode_chunk_16(
-            raw, w_shuf, even_mask, even_mul, odd_mask, odd_mul, thresh, base, diff,
+        let ascii = encode_chunk_16::<EXTENDED_HEX>(
+            raw, w_shuf, even_mask, even_mul, odd_mask, odd_mul, cutoff, offset_lut,
         );
         // SAFETY: `output.len() >= chunks * 16`, so `out_ptr` is valid for 16 writes and
         // advancing both pointers stays in bounds.
@@ -424,53 +453,58 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
     let mut input_index = chunks * 20;
     let mut output_index = chunks * 32;
 
-    let (w_shuf_128, em_128, eml_128, om_128, oml_128, th_128, bs_128, df_128) =
+    let (w_shuf_128, em_128, eml_128, om_128, oml_128, cut_128, lut_128) =
         encode_128_consts::<EXTENDED_HEX, UPPERCASE>();
 
     if chunks > 0 {
-        let w_shuf = _mm256_set_m128i(w_shuf_128, w_shuf_128);
+        let lo_shuf = _mm_add_epi8(w_shuf_128, _mm_set1_epi8(6));
+        let w_shuf = _mm256_set_m128i(w_shuf_128, lo_shuf);
         let even_mask = _mm256_set_m128i(em_128, em_128);
         let even_mul = _mm256_set_m128i(eml_128, eml_128);
         let odd_mask = _mm256_set_m128i(om_128, om_128);
         let odd_mul = _mm256_set_m128i(oml_128, oml_128);
-        let thresh = _mm256_set_m128i(th_128, th_128);
-        let base = _mm256_set_m128i(bs_128, bs_128);
-        let diff = _mm256_set_m128i(df_128, df_128);
+        let cutoff = _mm256_set_m128i(cut_128, cut_128);
+        let offset_lut = _mm256_set_m128i(lut_128, lut_128);
 
-        let mut in_ptr = input.as_ptr();
-        let mut out_ptr = output.as_mut_ptr().cast::<u8>();
-        for _ in 0..chunks {
-            // SAFETY: `chunks > 0` implies `input.len() >= (chunks - 1) * 20 + 26`, so both
-            // 16-byte loads at `in_ptr` and `in_ptr.add(10)` are in bounds.
-            let (hi_raw, lo_raw) = unsafe {
-                (
-                    _mm_loadu_si128(in_ptr.add(10).cast()),
-                    _mm_loadu_si128(in_ptr.cast()),
-                )
-            };
-            let raw = _mm256_set_m128i(hi_raw, lo_raw);
+        let in_ptr = input.as_ptr();
+        let out_ptr = output.as_mut_ptr().cast::<u8>();
+        // SAFETY: The first chunk guarantees 26 readable bytes.
+        let (hi_raw, lo_raw) = unsafe {
+            (
+                _mm_loadu_si128(in_ptr.add(10).cast()),
+                _mm_loadu_si128(in_ptr.cast()),
+            )
+        };
+        let first = _mm256_set_m128i(hi_raw, _mm_slli_si128::<6>(lo_raw));
+        let encode = |raw| {
             let w = _mm256_shuffle_epi8(raw, w_shuf);
             let even = _mm256_mulhi_epu16(_mm256_and_si256(w, even_mask), even_mul);
             let odd = _mm256_mullo_epi16(_mm256_and_si256(w, odd_mask), odd_mul);
             let indices = _mm256_or_si256(even, odd);
-            let is_alt = _mm256_cmpgt_epi8(indices, thresh);
-            let offset = _mm256_add_epi8(base, _mm256_and_si256(is_alt, diff));
-            let ascii = _mm256_add_epi8(indices, offset);
-            // SAFETY: `output.len() >= chunks * 32`, so `out_ptr` is valid for 32 writes and
-            // advancing both pointers stays in bounds.
-            unsafe {
-                _mm256_storeu_si256(out_ptr.cast(), ascii);
-                in_ptr = in_ptr.add(20);
-                out_ptr = out_ptr.add(32);
-            }
+            let key = if EXTENDED_HEX {
+                _mm256_subs_epu8(cutoff, indices)
+            } else {
+                _mm256_subs_epu8(indices, cutoff)
+            };
+            _mm256_add_epi8(indices, _mm256_shuffle_epi8(offset_lut, key))
+        };
+        // SAFETY: The first chunk has 32 writable bytes.
+        unsafe { _mm256_storeu_si256(out_ptr.cast(), encode(first)) };
+        for chunk in 1..chunks {
+            // SAFETY: The start is at least 14, and the exclusive end is
+            // `chunk * 20 + 26`, which is within the input by the chunk count above.
+            let raw = unsafe { _mm256_loadu_si256(in_ptr.add(chunk * 20 - 6).cast()) };
+            let ascii = encode(raw);
+            // SAFETY: Each chunk has 32 writable bytes.
+            unsafe { _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), ascii) };
         }
     }
 
     if input_index + 16 <= input.len() && output_index + 16 <= output.len() {
         // SAFETY: The guard above ensures `input_index + 16 <= input.len()`.
         let raw = unsafe { _mm_loadu_si128(input.as_ptr().add(input_index).cast()) };
-        let ascii = encode_chunk_16(
-            raw, w_shuf_128, em_128, eml_128, om_128, oml_128, th_128, bs_128, df_128,
+        let ascii = encode_chunk_16::<EXTENDED_HEX>(
+            raw, w_shuf_128, em_128, eml_128, om_128, oml_128, cut_128, lut_128,
         );
         // SAFETY: The guard above ensures `output_index + 16 <= output.len()`.
         unsafe {
@@ -497,7 +531,7 @@ fn decode_128_tables<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRI
         &LO_MASK_STD
     });
     let roll_tbl = load_16_i8(if EXTENDED_HEX { &ROLL_HEX } else { &ROLL_STD });
-    let pack_shuf = _mm_setr_epi8(4, 3, 2, 1, 0, 12, 11, 10, 9, 8, -1, -1, -1, -1, -1, -1);
+    let pack_shuf = _mm_setr_epi8(2, 1, 0, 5, 4, 10, 9, 8, 13, 12, -1, -1, -1, -1, -1, -1);
     (hi_mask, lo_mask, roll_tbl, pack_shuf)
 }
 
@@ -512,7 +546,7 @@ fn decode_chunk_16(
     pack_shuf: __m128i,
     mask_0f: __m128i,
     mul_0120: __m128i,
-    mul_0001_0400: __m128i,
+    pack_weights: __m128i,
     zero: __m128i,
 ) -> Option<__m128i> {
     let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
@@ -524,8 +558,10 @@ fn decode_chunk_16(
 
     let vals = _mm_add_epi8(v, _mm_shuffle_epi8(roll_tbl, hi));
     let merged10 = _mm_maddubs_epi16(vals, mul_0120);
-    let packed20 = _mm_madd_epi16(merged10, mul_0001_0400);
-    let q = _mm_or_si128(_mm_slli_epi64(packed20, 20), _mm_srli_epi64(packed20, 32));
+    let packed20 = _mm_madd_epi16(merged10, pack_weights);
+    // The first dword already has its 20 bits left-aligned on a byte boundary.
+    // Copy the second dword's top nibble into the vacant low nibble.
+    let q = _mm_or_si128(packed20, _mm_srli_epi64::<48>(packed20));
     Some(_mm_shuffle_epi8(q, pack_shuf))
 }
 
@@ -564,7 +600,7 @@ unsafe fn decode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
         decode_128_tables::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>();
     let mask_0f = _mm_set1_epi8(0x0f);
     let mul_0120 = _mm_set1_epi16(0x0120);
-    let mul_0001_0400 = _mm_set1_epi32(0x0001_0400);
+    let pack_weights = _mm_setr_epi32(0x0010_4000, 0x0001_0400, 0x0010_4000, 0x0001_0400);
     let zero = _mm_setzero_si128();
 
     while done < wide_chunks {
@@ -578,7 +614,7 @@ unsafe fn decode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
             pack_shuf,
             mask_0f,
             mul_0120,
-            mul_0001_0400,
+            pack_weights,
             zero,
         ) else {
             return done;
@@ -605,7 +641,7 @@ unsafe fn decode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
             pack_shuf,
             mask_0f,
             mul_0120,
-            mul_0001_0400,
+            pack_weights,
             zero,
         ) else {
             break;
@@ -627,7 +663,7 @@ unsafe fn decode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
 #[inline]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-fn decode_chunk_32(
+fn decode_chunk_32<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRICT_CASE: bool>(
     v: __m256i,
     hi_mask: __m256i,
     lo_mask: __m256i,
@@ -635,26 +671,47 @@ fn decode_chunk_32(
     pack_shuf: __m256i,
     mask_0f: __m256i,
     mul_0120: __m256i,
-    mul_0001_0400: __m256i,
+    pack_weights: __m256i,
     zero: __m256i,
 ) -> Option<__m256i> {
-    let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-    let lo = _mm256_and_si256(v, mask_0f);
-    let chk = _mm256_and_si256(
-        _mm256_shuffle_epi8(hi_mask, hi),
-        _mm256_shuffle_epi8(lo_mask, lo),
-    );
-    if _mm256_movemask_epi8(_mm256_cmpeq_epi8(chk, zero)) != 0 {
-        return None;
-    }
+    let vals = if EXTENDED_HEX {
+        let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+        let lo = _mm256_and_si256(v, mask_0f);
+        let chk = _mm256_and_si256(
+            _mm256_shuffle_epi8(hi_mask, hi),
+            _mm256_shuffle_epi8(lo_mask, lo),
+        );
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(chk, zero)) != 0 {
+            return None;
+        }
 
-    let vals = _mm256_add_epi8(v, _mm256_shuffle_epi8(roll_tbl, hi));
+        _mm256_add_epi8(v, _mm256_shuffle_epi8(roll_tbl, hi))
+    } else {
+        let digits = _mm256_adds_epu8(
+            _mm256_subs_epi8(v, _mm256_set1_epi8(b'2' as i8)),
+            _mm256_set1_epi8(26),
+        );
+        let letter_input = if STRICT_CASE {
+            v
+        } else {
+            _mm256_or_si256(v, _mm256_set1_epi8(0x20))
+        };
+        let bias = if STRICT_CASE && UPPERCASE { 37 } else { 5 };
+        let letters = _mm256_subs_epi8(
+            _mm256_add_epi8(letter_input, _mm256_set1_epi8(bias)),
+            _mm256_set1_epi8(102),
+        );
+        // The valid candidate is at most 31. Both candidates are out of
+        // range for an invalid byte, including non-ASCII bytes.
+        let ranks = _mm256_min_epu8(digits, letters);
+        if _mm256_movemask_epi8(_mm256_adds_epu8(ranks, _mm256_set1_epi8(96))) != 0 {
+            return None;
+        }
+        ranks
+    };
     let merged10 = _mm256_maddubs_epi16(vals, mul_0120);
-    let packed20 = _mm256_madd_epi16(merged10, mul_0001_0400);
-    let q = _mm256_or_si256(
-        _mm256_slli_epi64(packed20, 20),
-        _mm256_srli_epi64(packed20, 32),
-    );
+    let packed20 = _mm256_madd_epi16(merged10, pack_weights);
+    let q = _mm256_or_si256(packed20, _mm256_srli_epi64::<48>(packed20));
     Some(_mm256_shuffle_epi8(q, pack_shuf))
 }
 
@@ -704,13 +761,22 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
         let pack_shuf = _mm256_set_m128i(shuf_128, shuf_128);
         let mask_0f = _mm256_set1_epi8(0x0f);
         let mul_0120 = _mm256_set1_epi16(0x0120);
-        let mul_0001_0400 = _mm256_set1_epi32(0x0001_0400);
+        let pack_weights = _mm256_setr_epi32(
+            0x0010_4000,
+            0x0001_0400,
+            0x0010_4000,
+            0x0001_0400,
+            0x0010_4000,
+            0x0001_0400,
+            0x0010_4000,
+            0x0001_0400,
+        );
         let zero = _mm256_setzero_si256();
 
         for idx_32 in 0..chunks_32 {
             // SAFETY: `idx_32 < chunks_32` guarantees 32 readable bytes at `in_ptr`.
             let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
-            let Some(res) = decode_chunk_32(
+            let Some(res) = decode_chunk_32::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
                 v,
                 hi_mask,
                 lo_mask,
@@ -718,7 +784,7 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
                 pack_shuf,
                 mask_0f,
                 mul_0120,
-                mul_0001_0400,
+                pack_weights,
                 zero,
             ) else {
                 return done_16;
@@ -745,7 +811,7 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
     if done_16 < chunks_16 {
         let mask_0f = _mm_set1_epi8(0x0f);
         let mul_0120 = _mm_set1_epi16(0x0120);
-        let mul_0001_0400 = _mm_set1_epi32(0x0001_0400);
+        let pack_weights = _mm_setr_epi32(0x0010_4000, 0x0001_0400, 0x0010_4000, 0x0001_0400);
         let zero = _mm_setzero_si128();
         // SAFETY: `done_16 < chunks_16` guarantees 16 readable bytes at `in_ptr`.
         let v = unsafe { _mm_loadu_si128(in_ptr.cast()) };
@@ -757,7 +823,7 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
             shuf_128,
             mask_0f,
             mul_0120,
-            mul_0001_0400,
+            pack_weights,
             zero,
         ) {
             // SAFETY: `done_16 < chunks_16` guarantees 10 writable bytes at `out_ptr` (and 16 when

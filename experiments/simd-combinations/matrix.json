@@ -1,0 +1,169 @@
+[
+  {
+    "name": "b64-short",
+    "group": "b64",
+    "mode": "encode",
+    "sizes": [
+      1,
+      5,
+      6,
+      8,
+      12,
+      16,
+      24,
+      32
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ]
+  },
+  {
+    "name": "b64-bulk",
+    "group": "b64",
+    "mode": "encode",
+    "sizes": [
+      128,
+      4096,
+      16384
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ]
+  },
+  {
+    "name": "b64-periodic",
+    "group": "b64",
+    "mode": "encode",
+    "sizes": [
+      4096,
+      16384
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ],
+    "pattern": "periodic"
+  },
+  {
+    "name": "b64-format-mixed",
+    "group": "b64",
+    "mode": "format",
+    "sizes": [
+      4096,
+      16384
+    ],
+    "profiles": [
+      0
+    ],
+    "offsets": [
+      0
+    ],
+    "pattern": "mixed"
+  },
+  {
+    "name": "b32-encode",
+    "group": "b32",
+    "mode": "encode",
+    "sizes": [
+      1,
+      2,
+      4,
+      5,
+      8,
+      12,
+      16,
+      20,
+      40,
+      60,
+      61,
+      128,
+      4096,
+      16384
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ]
+  },
+  {
+    "name": "b32-decode",
+    "group": "b32",
+    "mode": "decode",
+    "sizes": [
+      5,
+      8,
+      20,
+      60,
+      61,
+      64,
+      1024,
+      16384
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ]
+  },
+  {
+    "name": "b32-errors",
+    "group": "b32",
+    "mode": "decode",
+    "sizes": [
+      1024
+    ],
+    "profiles": [
+      0,
+      1
+    ],
+    "offsets": [
+      0,
+      7
+    ],
+    "reject": true,
+    "reject_only": true
+  },
+  {
+    "name": "b32-stream-out",
+    "group": "b32",
+    "mode": "encode",
+    "sizes": [
+      16,
+      128,
+      1024
+    ],
+    "profiles": [
+      0
+    ],
+    "offsets": [
+      0
+    ],
+    "chunks": [
+      1,
+      5,
+      16,
+      127
+    ]
+  }
+]
