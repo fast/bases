@@ -1,4 +1,4 @@
-"""Check finite domains and bit placement for the 7-optimization version."""
+"""Check finite domains, block bounds, and bit placement for the SIMD experiments."""
 
 
 def signed_byte(value):
@@ -38,6 +38,36 @@ def check_base32_mapping():
             assert got == standard[index]
             got = index + (letter - 10 if max(10 - index, 0) == 0 else ord("0"))
             assert got == extended[index]
+
+
+def check_strict_base32hex():
+    for letter in (ord("A"), ord("a")):
+        alphabet = b"0123456789" + bytes(range(letter, letter + 22))
+        accepted = {byte: rank for rank, byte in enumerate(alphabet)}
+        correction = [10 - letter] + [-ord("0")] * 10 + [-128] * 5
+        for byte in range(256):
+            shifted = (byte - letter) % 256
+            key = max(0, shifted - (191 - letter))
+            delta = 0 if key & 128 else correction[key & 15]
+            rank = (byte + delta) % 256
+            assert (rank if rank < 32 else None) == accepted.get(byte), (letter, byte, rank)
+            assert bool(rank & 0xe0) == bool(min(rank + 96, 255) & 0x80)
+
+
+def check_decode_stores():
+    # The next full output block always covers the overlap. Only the last
+    # full block needs a spare-capacity check.
+    for block, overlap, half in [(20, 6, 10), (24, 4, 12)]:
+        for chunks in range(65):
+            for tail in (0, 1):
+                for extra in range(33):
+                    spare = tail * half + extra
+                    capacity = chunks * block + spare
+                    wide = chunks - int(chunks != 0 and spare < overlap)
+                    expected = min(max(0, capacity - overlap) // block, chunks)
+                    assert wide == expected
+                    if tail:
+                        assert (spare >= 16) == (chunks * block + 16 <= capacity)
 
 
 def check_multipliers():
@@ -83,6 +113,8 @@ def check_packing():
 if __name__ == "__main__":
     check_base32_arithmetic()
     check_base32_mapping()
+    check_strict_base32hex()
+    check_decode_stores()
     check_multipliers()
     check_overlap()
     check_packing()

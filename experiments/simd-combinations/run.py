@@ -16,8 +16,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 BASELINE = "197c8f89c20e38bcdf42d2041abb93805a0affea"
+OUTPUT_CAPACITY_BASELINE = "e61c329caf9de5170f6ddbf384e3a051a7079157"
 VERSIONS = ("stock", "twin", "reviewed")
-PROFILES = {"b32": ("B32", 10), "b64": ("B64", 6)}
+PROFILES = {"b32": ("B32", 11), "b64": ("B64", 6)}
 MODES = {"encode": "Encode", "decode": "Decode", "validate": "Validate",
          "in-place": "InPlace", "format": "Format"}
 
@@ -29,9 +30,13 @@ def change_once(path, old, new):
     path.write_text(source.replace(old, new, 1))
 
 
-def prepare(work, source_archive, static_ssse3):
+def prepare(work, source_archive, comparison_ref, static_ssse3):
     if source_archive is None:
-        archive = subprocess.check_output(["git", "archive", BASELINE], cwd=REPO)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{comparison_ref}^{{commit}}"],
+            cwd=REPO, text=True,
+        ).strip()
+        archive = subprocess.check_output(["git", "archive", commit], cwd=REPO)
     else:
         archive = source_archive.read_bytes()
     with tarfile.open(fileobj=io.BytesIO(archive)) as base:
@@ -83,7 +88,7 @@ def case_env(case, chunk):
     env = {"BASES_ONLY": f'{case["group"]}-{case["mode"]}', "BASES_PEERS": "reviewed",
            "BASES_SKIP_CHECK": "1", "BASES_SIZES": values("sizes"),
            "BASES_PROFILES": values("profiles"), "BASES_OFFSETS": values("offsets")}
-    for setting in ("reject", "reject_only", "pattern"):
+    for setting in ("reject", "reject_only", "pattern", "consume"):
         if case.get(setting):
             env[f"BASES_{'INPUT_PATTERN' if setting == 'pattern' else setting.upper()}"] = (
                 "1" if case[setting] is True else case[setting]
@@ -141,7 +146,11 @@ def main():
     parser.add_argument("--static-ssse3", action="store_true", help="force SSSE3 on a CPU that supports it")
     parser.add_argument("--verify-only", action="store_true", help="skip timings")
     parser.add_argument("--repetitions", type=int, default=11)
-    parser.add_argument("--baseline-archive", type=Path, help="archive of the pinned commit for an offline run")
+    parser.add_argument("--strict-base32hex", action="store_true",
+                        help="time strict uppercase and lowercase Base32Hex decoding")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--comparison-ref", help="commit to compare against")
+    baseline.add_argument("--baseline-archive", type=Path, help="baseline archive for an offline run")
     args = parser.parse_args()
     cores = args.core or [("local", [])]
     if len({name for name, _ in cores}) != len(cores) or args.repetitions < 1:
@@ -155,11 +164,21 @@ def main():
             parser.error("unset CARGO_ENCODED_RUSTFLAGS before forcing SSSE3")
         env["RUSTFLAGS"] = (env.get("RUSTFLAGS", "") + " -C target-feature=+ssse3,-avx2").strip()
     env.update(BASES_REPEAT=str(args.repetitions), BASES_BUDGET="4000000")
+    comparison_ref = args.comparison_ref or (OUTPUT_CAPACITY_BASELINE if args.strict_base32hex else BASELINE)
+    if args.strict_base32hex:
+        decode = {"group": "b32", "mode": "decode", "profiles": [1, 10], "offsets": [0, 7]}
+        large_size = (64 << 20) + 13
+        cases = [
+            dict(decode, name="strict-base32hex", sizes=[1024, 16384, 1048576, large_size]),
+            dict(decode, name="strict-base32hex-readback", sizes=[large_size], consume=True),
+        ]
+    else:
+        cases = json.loads((HERE / "matrix.json").read_text())
     with (output / "rustc.txt").open("w") as info:
         subprocess.run(["rustc", "-vV"], check=True, stdout=info)
     with tempfile.TemporaryDirectory(prefix="bases-simd-") as tmp:
         work = Path(tmp)
-        prepare(work, args.baseline_archive, args.static_ssse3)
+        prepare(work, args.baseline_archive, comparison_ref, args.static_ssse3)
         env["CARGO_TARGET_DIR"] = str(work / "target")
         executable = build(work, output, env)
         verification = env | {"BASES_CANDIDATE": "reviewed", "BASES_VERIFY_GUARDS": "1",
@@ -169,7 +188,7 @@ def main():
             run(executable, prefix, verification, output, f"{label}-verify", verify=True)
         if args.verify_only:
             return
-        for case in json.loads((HERE / "matrix.json").read_text()):
+        for case in cases:
             print(case["name"], flush=True)
             for label, prefix in cores:
                 for chunk in case.get("chunks", [None]):

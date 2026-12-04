@@ -158,7 +158,7 @@ macro_rules! implementation {
                 make::<base16::Base16<policy::Upper, policy::Strict>>(),
             ];
             #[allow(dead_code)]
-            pub const B32: [Entry; 10] = [
+            pub const B32: [Entry; 11] = [
                 make::<$library::Base32>(),
                 make::<$library::Base32Hex>(),
                 make::<base32::Base32<base32::Standard, policy::Unpadded, policy::Lower, policy::Strict>>(),
@@ -169,6 +169,7 @@ macro_rules! implementation {
                 make::<base32::Base32<base32::ExtendedHex, policy::Padded, policy::Upper, policy::Strict>>(),
                 make::<base32::Base32<base32::Standard, policy::PaddedOptional, policy::Upper, policy::Mixed>>(),
                 make::<base32::Base32<base32::ExtendedHex, policy::PaddedOptional, policy::Upper, policy::Mixed>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::Padded, policy::Lower, policy::Strict>>(),
             ];
             #[allow(dead_code)]
             pub const B64: [Entry; 6] = [
@@ -192,7 +193,7 @@ fn encoding(group: &str, p: usize) -> data_encoding::Encoding {
         ("hex", 1) => HEXLOWER,
         ("hex", 2) => HEXUPPER,
         ("b32", 0 | 6 | 8) => BASE32,
-        ("b32", 1 | 7 | 9) => BASE32HEX,
+        ("b32", 1 | 7 | 9 | 10) => BASE32HEX,
         ("b32", 2 | 4) => BASE32_NOPAD,
         ("b32", 3 | 5) => BASE32HEX_NOPAD,
         ("b64", 0 | 4) => BASE64,
@@ -205,7 +206,7 @@ fn encoding(group: &str, p: usize) -> data_encoding::Encoding {
 
 fn wire(group: &str, p: usize, input: &[u8]) -> Vec<u8> {
     let text = encoding(group,p).encode(input);
-    if group == "b32" && matches!(p,2|3) { text.to_ascii_lowercase().into_bytes() } else { text.into_bytes() }
+    if group == "b32" && matches!(p, 2 | 3 | 10) { text.to_ascii_lowercase().into_bytes() } else { text.into_bytes() }
 }
 
 fn bytes(size: usize, mut state: u32) -> Vec<u8> {
@@ -216,6 +217,10 @@ fn bytes(size: usize, mut state: u32) -> Vec<u8> {
 }
 
 type Peer = (&'static str, Entry);
+
+fn allows_optional_padding(group: &str, profile: usize) -> bool {
+    (group == "b64" && profile >= 4) || (group == "b32" && matches!(profile, 8 | 9))
+}
 
 fn check(mode: Mode, group: &str, p: usize, peers: &[Peer]) {
     let encoded_path = !mode.is_encode();
@@ -274,8 +279,7 @@ fn check(mode: Mode, group: &str, p: usize, peers: &[Peer]) {
         return;
     }
     if !matches!(mode,Mode::Decode|Mode::Validate) { return; }
-    let optional_padding = (group == "b64" && p >= 4) || (group == "b32" && p >= 8);
-    if optional_padding {
+    if allows_optional_padding(group, p) {
         for n in 0..=138 {
             let raw = &fixtures[..n];
             let padded = wire(group,p,raw);
@@ -565,7 +569,7 @@ fn time_case(group: &str, p: usize, mode: Mode, size: usize, offset: usize, stag
         }
     }
     if std::env::var_os("BASES_WIRE_UNPADDED").is_some() {
-        assert!(!mode.is_encode() && ((group == "b64" && p >= 4) || (group == "b32" && p >= 8)));
+        assert!(!mode.is_encode() && allows_optional_padding(group, p));
         let end = coded_bytes.iter().rposition(|&byte| byte != b'=').map_or(0, |index| index + 1);
         coded_bytes.truncate(end);
     }
