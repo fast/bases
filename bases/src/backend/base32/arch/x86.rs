@@ -64,8 +64,6 @@ use x86_arch::_mm256_and_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_castsi256_si128;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_cmpeq_epi8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_extracti128_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_loadu_si256;
@@ -105,6 +103,8 @@ use x86_arch::_mm256_storeu_si256;
 use x86_arch::_mm256_subs_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_subs_epu8;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_testc_si256;
 
 use crate::backend::base32::LO_MASK_HEX;
 use crate::backend::base32::LO_MASK_STD;
@@ -445,11 +445,7 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    let chunks = if input.len() >= 26 {
-        ((input.len() - 6) / 20).min(output.len() / 32)
-    } else {
-        0
-    };
+    let chunks = (input.len() / 20).min(output.len() / 32);
     let mut input_index = chunks * 20;
     let mut output_index = chunks * 32;
 
@@ -458,7 +454,8 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
 
     if chunks > 0 {
         let lo_shuf = _mm_add_epi8(w_shuf_128, _mm_set1_epi8(6));
-        let w_shuf = _mm256_set_m128i(w_shuf_128, lo_shuf);
+        let shuf = _mm256_set_m128i(w_shuf_128, lo_shuf);
+        let edge_shuf = _mm256_set_m128i(lo_shuf, w_shuf_128);
         let even_mask = _mm256_set_m128i(em_128, em_128);
         let even_mul = _mm256_set_m128i(eml_128, eml_128);
         let odd_mask = _mm256_set_m128i(om_128, om_128);
@@ -468,16 +465,8 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
 
         let in_ptr = input.as_ptr();
         let out_ptr = output.as_mut_ptr().cast::<u8>();
-        // SAFETY: The first chunk guarantees 26 readable bytes.
-        let (hi_raw, lo_raw) = unsafe {
-            (
-                _mm_loadu_si128(in_ptr.add(10).cast()),
-                _mm_loadu_si128(in_ptr.cast()),
-            )
-        };
-        let first = _mm256_set_m128i(hi_raw, _mm_slli_si128::<6>(lo_raw));
-        let encode = |raw| {
-            let w = _mm256_shuffle_epi8(raw, w_shuf);
+        let encode = |raw, layout| {
+            let w = _mm256_shuffle_epi8(raw, layout);
             let even = _mm256_mulhi_epu16(_mm256_and_si256(w, even_mask), even_mul);
             let odd = _mm256_mullo_epi16(_mm256_and_si256(w, odd_mask), odd_mul);
             let indices = _mm256_or_si256(even, odd);
@@ -488,15 +477,30 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
             };
             _mm256_add_epi8(indices, _mm256_shuffle_epi8(offset_lut, key))
         };
-        // SAFETY: The first chunk has 32 writable bytes.
-        unsafe { _mm256_storeu_si256(out_ptr.cast(), encode(first)) };
-        for chunk in 1..chunks {
-            // SAFETY: The start is at least 14, and the exclusive end is
-            // `chunk * 20 + 26`, which is within the input by the chunk count above.
-            let raw = unsafe { _mm256_loadu_si256(in_ptr.add(chunk * 20 - 6).cast()) };
-            let ascii = encode(raw);
-            // SAFETY: Each chunk has 32 writable bytes.
-            unsafe { _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), ascii) };
+        // First and last blocks never read beyond their 20-byte inputs.
+        let encode_edge = |chunk: usize| {
+            // SAFETY: Callers pass chunk < chunks, which bounds both reads and the write.
+            unsafe {
+                let src = in_ptr.add(chunk * 20);
+                let lo = _mm_loadu_si128(src.cast());
+                let hi = _mm_loadu_si128(src.add(4).cast());
+                let raw = _mm256_set_m128i(hi, lo);
+                _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, edge_shuf));
+            }
+        };
+
+        encode_edge(0);
+        if chunks > 1 {
+            let last = chunks - 1;
+            for chunk in 1..last {
+                // SAFETY: The load starts inside the input and ends before the last block ends.
+                // The chunk count also guarantees 32 writable bytes for this block.
+                unsafe {
+                    let raw = _mm256_loadu_si256(in_ptr.add(chunk * 20 - 6).cast());
+                    _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, shuf));
+                }
+            }
+            encode_edge(last);
         }
     }
 
@@ -672,16 +676,13 @@ fn decode_chunk_32<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRICT
     mask_0f: __m256i,
     mul_0120: __m256i,
     pack_weights: __m256i,
-    zero: __m256i,
+    _zero: __m256i,
 ) -> Option<__m256i> {
     let vals = if EXTENDED_HEX {
         let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
-        let lo = _mm256_and_si256(v, mask_0f);
-        let chk = _mm256_and_si256(
-            _mm256_shuffle_epi8(hi_mask, hi),
-            _mm256_shuffle_epi8(lo_mask, lo),
-        );
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(chk, zero)) != 0 {
+        let required = _mm256_shuffle_epi8(hi_mask, hi);
+        let allowed = _mm256_shuffle_epi8(lo_mask, v);
+        if _mm256_testc_si256(allowed, required) == 0 {
             return None;
         }
 
@@ -749,13 +750,22 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
     out_len: usize,
 ) -> usize {
     let chunks_32 = chunks_16 / 2;
-    let wide_32 = (out_len.saturating_sub(6) / 20).min(chunks_32);
     let mut done_16 = 0;
+    // All full chunks have space for their exact output. The remainder covers the
+    // overlap at the last full chunk and, when present, the final 16-byte input chunk.
+    let spare = out_len - chunks_32 * 20;
 
     let (hi_128, lo_128, roll_128, shuf_128) =
         decode_128_tables::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>();
     if chunks_32 > 0 {
-        let hi_mask = _mm256_set_m128i(hi_128, hi_128);
+        // Every earlier chunk has another full output block after it. Only the last
+        // full chunk needs to check the remaining space for an overlapping store.
+        let wide_32 = chunks_32 - usize::from(spare < 6);
+        // Replace the zero entries for invalid rows with a bit that
+        // the column table never provides.
+        let bad_rows = _mm_cmpeq_epi8(hi_128, _mm_setzero_si128());
+        let required = _mm_or_si128(hi_128, _mm_and_si128(bad_rows, _mm_set1_epi8(-128)));
+        let hi_mask = _mm256_set_m128i(required, required);
         let lo_mask = _mm256_set_m128i(lo_128, lo_128);
         let roll_tbl = _mm256_set_m128i(roll_128, roll_128);
         let pack_shuf = _mm256_set_m128i(shuf_128, shuf_128);
@@ -773,34 +783,40 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
         );
         let zero = _mm256_setzero_si256();
 
-        for idx_32 in 0..chunks_32 {
-            // SAFETY: `idx_32 < chunks_32` guarantees 32 readable bytes at `in_ptr`.
+        let decode = |v| {
+            decode_chunk_32::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
+                v, hi_mask, lo_mask, roll_tbl, pack_shuf, mask_0f, mul_0120, pack_weights, zero,
+            )
+        };
+        for _ in 0..wide_32 {
+            // SAFETY: Each wide chunk has 32 readable bytes and 26 writable bytes. Its input
+            // is fully loaded before the write, so in-place decoding cannot overtake the input.
             let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
-            let Some(res) = decode_chunk_32::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
-                v,
-                hi_mask,
-                lo_mask,
-                roll_tbl,
-                pack_shuf,
-                mask_0f,
-                mul_0120,
-                pack_weights,
-                zero,
-            ) else {
+            let Some(res) = decode(v) else {
                 return done_16;
             };
             let lo = _mm256_castsi256_si128(res);
             let hi = _mm256_extracti128_si256::<1>(res);
-            // SAFETY: `idx_32 < chunks_32` guarantees 20 writable bytes at `out_ptr` (and 26 when
-            // `idx_32 < wide_32`), this chunk's input was already loaded, and advancing by 32 and
-            // 20 bytes stays within both buffers.
+            // SAFETY: The wide chunk count bounds both stores and pointer advances.
             unsafe {
-                if idx_32 < wide_32 {
-                    _mm_storeu_si128(out_ptr.cast(), lo);
-                    _mm_storeu_si128(out_ptr.add(10).cast(), hi);
-                } else {
-                    store_20_avx2(out_ptr, res);
-                }
+                _mm_storeu_si128(out_ptr.cast(), lo);
+                _mm_storeu_si128(out_ptr.add(10).cast(), hi);
+                in_ptr = in_ptr.add(32);
+                out_ptr = out_ptr.add(20);
+            }
+            done_16 += 2;
+        }
+
+        // Only the final full chunk can have fewer than 26 writable bytes remaining.
+        if wide_32 < chunks_32 {
+            // SAFETY: One remaining chunk guarantees 32 readable and 20 writable bytes.
+            let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
+            let Some(res) = decode(v) else {
+                return done_16;
+            };
+            // SAFETY: The exact store writes 20 bytes, after all 32 input bytes were read.
+            unsafe {
+                store_20_avx2(out_ptr, res);
                 in_ptr = in_ptr.add(32);
                 out_ptr = out_ptr.add(20);
             }
@@ -827,10 +843,10 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
             zero,
         ) {
             // SAFETY: `done_16 < chunks_16` guarantees 10 writable bytes at `out_ptr` (and 16 when
-            // `done_16 * 10 + 16 <= out_len`), this chunk's input was already loaded, and AVX2
+            // `spare >= 16`), this chunk's input was already loaded, and AVX2
             // implies SSSE3.
             unsafe {
-                if done_16 * 10 + 16 <= out_len {
+                if spare >= 16 {
                     _mm_storeu_si128(out_ptr.cast(), res);
                 } else {
                     store_10_ssse3(out_ptr, res);

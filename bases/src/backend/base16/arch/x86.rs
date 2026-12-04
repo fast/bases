@@ -30,7 +30,7 @@ use x86_arch::_mm_adds_epu8;
 use x86_arch::_mm_and_si128;
 use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_maddubs_epi16;
-use x86_arch::_mm_min_epu8;
+use x86_arch::_mm_max_epu8;
 use x86_arch::_mm_movemask_epi8;
 use x86_arch::_mm_or_si128;
 use x86_arch::_mm_packus_epi16;
@@ -40,14 +40,10 @@ use x86_arch::_mm_setr_epi8;
 use x86_arch::_mm_shuffle_epi8;
 use x86_arch::_mm_srli_epi16;
 use x86_arch::_mm_storeu_si128;
-use x86_arch::_mm_sub_epi8;
-use x86_arch::_mm_subs_epu8;
 use x86_arch::_mm_unpackhi_epi8;
 use x86_arch::_mm_unpacklo_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_add_epi8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_adds_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_and_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -55,9 +51,7 @@ use x86_arch::_mm256_loadu_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_maddubs_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_min_epu8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_movemask_epi8;
+use x86_arch::_mm256_max_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_or_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -79,9 +73,7 @@ use x86_arch::_mm256_srli_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_storeu_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_sub_epi8;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_subs_epu8;
+use x86_arch::_mm256_testz_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_unpackhi_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -346,29 +338,28 @@ fn encode_avx2<const UPPERCASE: bool>(
 #[inline]
 #[target_feature(enable = "ssse3")]
 fn decode_nibbles_128<const UPPERCASE: bool, const STRICT_CASE: bool>(v: __m128i) -> __m128i {
-    // Saturation maps digits to 0-9 and letters to 10-15; all other bytes stay above 15.
-    let digits = _mm_sub_epi8(
-        _mm_subs_epu8(
-            _mm_add_epi8(v, _mm_set1_epi8(!b'9' as i8)),
-            _mm_set1_epi8(6),
-        ),
-        _mm_set1_epi8(-16),
+    if STRICT_CASE {
+        // All valid digits share slot 9. The letters occupy slots 1..=6.
+        // PSHUFB inserts zero for non-ASCII bytes. The result is at most
+        // 15 only when the input is a digit or a letter of the chosen case.
+        let letter = if UPPERCASE { -55 } else { -87 };
+        let offset = _mm_setr_epi8(
+            0, letter, letter, letter, letter, letter, letter, 0, 0, -48, 0, 0, 0, 0, 0, 0,
+        );
+        let key = _mm_max_epu8(v, _mm_set1_epi8(b'9' as i8));
+        return _mm_add_epi8(v, _mm_shuffle_epi8(offset, key));
+    }
+    let upper = if !STRICT_CASE || UPPERCASE { 10 } else { 64 };
+    let lower = if !STRICT_CASE || !UPPERCASE { 10 } else { 64 };
+    // Adding 15 puts '0' at 0x3f, '1'..'9' at 0x40..0x48, and each letter range
+    // at the start of its own high-nibble row. Every invalid sum is above 15.
+    let high = _mm_setr_epi8(
+        64, 64, 64, -128, 1, upper, 64, lower, 64, 64, 64, 64, 64, 64, 64, 64,
     );
-    let letters = if STRICT_CASE {
-        v
-    } else {
-        _mm_and_si128(v, _mm_set1_epi8(!0x20))
-    };
-    let base = if STRICT_CASE && !UPPERCASE {
-        b'a'
-    } else {
-        b'A'
-    };
-    let letters = _mm_adds_epu8(
-        _mm_sub_epi8(letters, _mm_set1_epi8(base as i8)),
-        _mm_set1_epi8(10),
-    );
-    _mm_min_epu8(digits, letters)
+    let low = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 64, 64, 64, 64, 64, -128);
+    let biased = _mm_add_epi8(v, _mm_set1_epi8(15));
+    let row = _mm_and_si128(_mm_srli_epi16::<4>(biased), _mm_set1_epi8(15));
+    _mm_add_epi8(_mm_shuffle_epi8(high, row), _mm_shuffle_epi8(low, biased))
 }
 
 #[inline]
@@ -434,28 +425,34 @@ unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn decode_nibbles_256<const UPPERCASE: bool, const STRICT_CASE: bool>(v: __m256i) -> __m256i {
-    let digits = _mm256_sub_epi8(
-        _mm256_subs_epu8(
-            _mm256_add_epi8(v, _mm256_set1_epi8(!b'9' as i8)),
-            _mm256_set1_epi8(6),
-        ),
-        _mm256_set1_epi8(-16),
+    if STRICT_CASE {
+        // All valid digits share slot 9. The letters occupy slots 1..=6.
+        // PSHUFB inserts zero for non-ASCII bytes. The result is at most
+        // 15 only when the input is a digit or a letter of the chosen case.
+        let letter = if UPPERCASE { -55 } else { -87 };
+        let offset = _mm_setr_epi8(
+            0, letter, letter, letter, letter, letter, letter, 0, 0, -48, 0, 0, 0, 0, 0, 0,
+        );
+        let key = _mm256_max_epu8(v, _mm256_set1_epi8(b'9' as i8));
+        return _mm256_add_epi8(
+            v,
+            _mm256_shuffle_epi8(_mm256_set_m128i(offset, offset), key),
+        );
+    }
+    let upper = if !STRICT_CASE || UPPERCASE { 10 } else { 64 };
+    let lower = if !STRICT_CASE || !UPPERCASE { 10 } else { 64 };
+    // Adding 15 puts '0' at 0x3f, '1'..'9' at 0x40..0x48, and each letter range
+    // at the start of its own high-nibble row. Every invalid sum is above 15.
+    let high = _mm_setr_epi8(
+        64, 64, 64, -128, 1, upper, 64, lower, 64, 64, 64, 64, 64, 64, 64, 64,
     );
-    let letters = if STRICT_CASE {
-        v
-    } else {
-        _mm256_and_si256(v, _mm256_set1_epi8(!0x20))
-    };
-    let base = if STRICT_CASE && !UPPERCASE {
-        b'a'
-    } else {
-        b'A'
-    };
-    let letters = _mm256_adds_epu8(
-        _mm256_sub_epi8(letters, _mm256_set1_epi8(base as i8)),
-        _mm256_set1_epi8(10),
-    );
-    _mm256_min_epu8(digits, letters)
+    let low = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 64, 64, 64, 64, 64, -128);
+    let biased = _mm256_add_epi8(v, _mm256_set1_epi8(15));
+    let row = _mm256_and_si256(_mm256_srli_epi16::<4>(biased), _mm256_set1_epi8(15));
+    _mm256_add_epi8(
+        _mm256_shuffle_epi8(_mm256_set_m128i(high, high), row),
+        _mm256_shuffle_epi8(_mm256_set_m128i(low, low), biased),
+    )
 }
 
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -467,8 +464,7 @@ fn decode_chunk_64<const UPPERCASE: bool, const STRICT_CASE: bool>(
 ) -> Option<__m256i> {
     let nib0 = decode_nibbles_256::<UPPERCASE, STRICT_CASE>(in0);
     let nib1 = decode_nibbles_256::<UPPERCASE, STRICT_CASE>(in1);
-    let err = _mm256_adds_epu8(_mm256_or_si256(nib0, nib1), _mm256_set1_epi8(112));
-    if _mm256_movemask_epi8(err) != 0 {
+    if _mm256_testz_si256(_mm256_or_si256(nib0, nib1), _mm256_set1_epi8(-16)) == 0 {
         return None;
     }
 
