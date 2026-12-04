@@ -1,0 +1,34 @@
+variant	codec	candidate	case	scenario	size	profile	stage
+mulplus32	Base32	Adjust multiply factors to keep the high-half multiply	Encode 4 KiB	b32-encode	4096	0	0
+bias32	Base32	Map indices to ASCII with a register shuffle	Encode 4 KiB	b32-encode	4096	0	0
+overlap2	Base32	Use one bounded overlapping load per later block	Encode 4 KiB	b32-encode	4096	0	0
+pack	Base32	Fold a shift into the decode packing weights	Decode 16 KiB	b32-decode	16384	0	0
+b32arithmetic	Base32	Compute Standard character ranks with saturating arithmetic	Decode 16 KiB	b32-decode	16384	0	0
+latemask32	Base32	Clear bits after multiplication instead (alternative)	Encode 16 KiB	b32-encode	16384	0	0
+pdepwin	Base32	Use BMI2 to split short inputs into five-bit groups	Encode 12 B	b32-encode	12	0	0
+wordtail32	Base32	Write a padded tail as one word	Encode 2 B	b32-encode	2	0	0
+short32	Base32	Decode exactly eight characters with SIMD	Decode 5 B	b32-decode	5	0	0
+padb32	Base32	Scan trailing padding in word-sized steps	Validate 16 B	b32-validate	16	0	0
+partialstage	Base32	Stage incomplete input directly	Stream decode 128 B, 1-character updates	b32-stream-in-stream1	128	0	0
+streamjunction	Base32	Locate padding at a stream boundary with word operations	Stream decode 256 B, 127-character updates	b32-stream-in-stream127	256	0	0
+rounded64	Base64	Use a rounded multiply for the high halves	Encode 16 KiB	b64-bulk	16384	0	0
+mullo64	Base64	Change a low-half multiply factor without changing the bits	URL-safe encode 1 KiB	b64-bulk	1024	1	0
+capacity64	Base64	Remove the second release capacity check	Encode 1 B	b64-short	1	0	0
+pairlookup64	Base64	Encode two characters with a scalar table lookup	Encode 15 B, rotating inputs	b64-diverse	15	0	0
+repeatprefix64	Base64	Detect a repeating prefix and encode it in batches	Encode 8 KiB, repeated then mixed input	b64-mixed	8192	0	0
+formatlookahead	Base64	Use readable lookahead at formatter boundaries	Unpadded URL-safe display, 64 KiB	b64-format	65536	3	0
+six64enc	Base64	Encode exactly six bytes with SIMD	URL-safe encode 6 B	b64-short	6	1	0
+short64	Base64	Decode short inputs with an exact eight-character load	Decode 8 B	b64-decode	8	0	0
+firstbadcompact	Base64	Find the first invalid character from the SIMD mask	Reject at wire index 31, 1 KiB fixture	b64-errors	1024	0	31
+tailvalues64	Base64	Compute the in-place tail before writing it back	URL-safe in-place decode 2 B	b64-place	2	1	0
+streamaligned	Base64	Decode complete streaming quanta directly	Stream decode 128 B, 16-character updates	b64-stream-in-stream16	128	0	0
+widehex	Base16	Spread the output nibbles with one multiply and shift	Lowercase encode 4 KiB	hex-encode	4096	0	0
+streamstores	Base16	Use non-temporal stores for large aligned output	Encode 16 MiB, no output readback	hex-large	16777216	0	0
+hextags16	Base16	Keep the nibble value and validity tag in one vector	Permissive decode 128 B	hex-decode	128	0	0
+narrowhex	Base16	Narrow decoded values directly to bytes	Permissive decode 4 KiB	hex-decode	4096	0	0
+preferredcase16	Base16	Try the preferred letter case before the mixed-case path	Permissive decode 16 KiB, lowercase input	hex-decode	16384	0	0
+digits	Base16	Map digits with signed saturating subtraction	Permissive decode 4 KiB	hex-decode	4096	0	0
+masktest	Base16	Check the high nibble directly (alternative to tagged decode)	Permissive decode 4 KiB	hex-decode	4096	0	0
+streamquantum	Base16	Encode a full stream quantum directly	Stream encode 32 B, 1-byte updates	hex-stream-out-stream1	32	0	0
+alignedvalidate	Validation	Skip a redundant leading check for aligned input	Base16 validate 255 B	hex-validate	255	0	0
+compactvalidation	Validation	Cover the validation tail with fewer vectors	Base16 validate 255 B	hex-validate	255	0	0

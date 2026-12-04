@@ -1,0 +1,760 @@
+#![allow(unsafe_code)]
+
+use std::hint::black_box;
+use std::mem::MaybeUninit;
+use std::time::Instant;
+
+fn stream_chunk(default: usize) -> usize {
+    std::env::var("BASES_STREAM_CHUNK").ok()
+        .map(|value| value.parse().expect("numeric chunk size"))
+        .unwrap_or(default)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { Encode, Decode, Uninit, StreamEncode, StreamDecode, InPlace, Validate, Reject, ValidateReject, Format }
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Encode => "encode",
+            Self::Decode => "decode",
+            Self::Uninit => "uninit",
+            Self::StreamEncode => "encode-stream",
+            Self::StreamDecode => "decode-stream",
+            Self::InPlace => "in-place",
+            Self::Validate => "validate",
+            Self::Reject => "reject",
+            Self::ValidateReject => "validate-reject",
+            Self::Format => "format",
+        }
+    }
+
+    fn is_encode(self) -> bool { matches!(self, Self::Encode | Self::StreamEncode | Self::Format) }
+}
+
+struct FormatWriter<'output> {
+    output: &'output mut [u8],
+    len: usize,
+}
+
+impl std::fmt::Write for FormatWriter<'_> {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        let stop = self.len + value.len();
+        let out = self.output.get_mut(self.len..stop).ok_or(std::fmt::Error)?;
+        out.copy_from_slice(value.as_bytes());
+        self.len = stop;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    run: fn(Mode, &[u8], &mut [u8], usize) -> usize,
+    inspect: fn(&[u8], &mut [u8]) -> Result<usize, String>,
+    inspect_in_place: fn(&[u8]) -> Result<Vec<u8>, String>,
+    native_in_place: fn(&mut [u8]) -> usize,
+    exact_error: fn(&[u8]) -> String,
+    stream_trace: fn(&[u8], &[u8], &[u8], usize, usize) -> String,
+}
+
+fn as_uninit(output: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+    // SAFETY: MaybeUninit<u8> has the same layout as u8, and the span is writable.
+    unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast(), output.len()) }
+}
+
+macro_rules! implementation {
+    ($module:ident, $library:ident) => {
+        mod $module {
+            use crate::{Entry, FormatWriter, Mode, as_uninit};
+            use $library::{DecodeError, DecodeSliceError, base16, base32, base64, policy};
+
+            fn run<C: $library::Codec>(mode: Mode, input: &[u8], output: &mut [u8], chunk: usize) -> usize {
+                match mode {
+                    Mode::Encode => C::encode_into(input, output).unwrap().len(),
+                    Mode::Decode => C::decode_into(input, output).unwrap().len(),
+                    Mode::Uninit => C::decode_into_uninit(input, as_uninit(output)).unwrap().len(),
+                    Mode::StreamEncode => {
+                        let mut encoder = C::encoder();
+                        let mut done = 0;
+                        for chunk in input.chunks(if chunk == 0 { 97 } else { chunk }) {
+                            done += encoder.update(chunk, &mut output[done..]).unwrap().len();
+                        }
+                        done + encoder.finish(&mut output[done..]).unwrap().len()
+                    }
+                    Mode::StreamDecode => {
+                        let mut decoder = C::decoder();
+                        let mut done = 0;
+                        for chunk in input.chunks(if chunk == 0 { 127 } else { chunk }) {
+                            done += decoder.update(chunk, &mut output[done..]).unwrap().len();
+                        }
+                        done + decoder.finish(&mut output[done..]).unwrap().len()
+                    }
+                    Mode::InPlace => {
+                        let dst = &mut output[..input.len()];
+                        dst.copy_from_slice(input);
+                        C::decode_in_place(dst).unwrap().len()
+                    }
+                    Mode::Validate => {
+                        C::validate(input).unwrap();
+                        input.len()
+                    }
+                    Mode::ValidateReject => match C::validate(input) {
+                        Err(DecodeError::InvalidByte { byte: 0xff, index }) => index,
+                        other => panic!("{other:?}"),
+                    },
+                    Mode::Reject => match C::decode_into(input, output) {
+                        Err(DecodeSliceError::Decode(DecodeError::InvalidByte { byte: 0xff, index })) => index,
+                        other => panic!("{other:?}"),
+                    },
+                    Mode::Format => {
+                        let mut writer = FormatWriter { output, len: 0 };
+                        std::fmt::write(&mut writer, format_args!("{}", C::display(input))).unwrap();
+                        writer.len
+                    }
+                }
+            }
+
+            fn inspect<C: $library::Codec>(input: &[u8], output: &mut [u8]) -> Result<usize, String> {
+                C::decode_into(input, output).map(|v| v.len()).map_err(|e| format!("{e:?}"))
+            }
+
+            fn inspect_in_place<C: $library::Codec>(input: &[u8]) -> Result<Vec<u8>, String> {
+                let mut input = input.to_vec();
+                C::decode_in_place(&mut input).map(|v| v.to_vec()).map_err(|e| format!("{e:?}"))
+            }
+
+            fn native_in_place<C: $library::Codec>(input: &mut [u8]) -> usize {
+                C::decode_in_place(input).unwrap().len()
+            }
+
+            fn exact_error<C: $library::Codec>(input: &[u8]) -> String {
+                format!("{:?}", C::validate(input))
+            }
+
+            fn stream_trace<C: $library::Codec>(
+                good_prefix: &[u8], next: &[u8], recovery: &[u8], out_cap: usize, split: usize,
+            ) -> String {
+                let mut decoder = C::decoder();
+                let mut scratch = [0_u8; 128];
+                let before = decoder.update(good_prefix, &mut scratch).map(|data| data.to_vec());
+                let a = decoder.update(&next[..split], &mut scratch[..out_cap]).map(|data| data.to_vec());
+                let b = match a {
+                    Ok(_) => Some(decoder.update(&next[split..], &mut scratch[..out_cap]).map(|data| data.to_vec())),
+                    Err(_) => None,
+                };
+                let c = decoder.update(recovery, &mut scratch).map(|data| data.to_vec());
+                let end = decoder.finish(&mut scratch).map(|data| data.to_vec());
+                format!("{before:?} / {a:?} / {b:?} / {c:?} / {end:?}")
+            }
+
+            const fn make<C: $library::Codec>() -> Entry {
+                Entry { run: run::<C>, inspect: inspect::<C>, inspect_in_place: inspect_in_place::<C>, native_in_place: native_in_place::<C>, exact_error: exact_error::<C>, stream_trace: stream_trace::<C> }
+            }
+
+            #[allow(dead_code)]
+            pub const HEX: [Entry; 3] = [
+                make::<$library::Base16Lower>(),
+                make::<base16::Base16<policy::Lower, policy::Strict>>(),
+                make::<base16::Base16<policy::Upper, policy::Strict>>(),
+            ];
+            #[allow(dead_code)]
+            pub const B32: [Entry; 11] = [
+                make::<$library::Base32>(),
+                make::<$library::Base32Hex>(),
+                make::<base32::Base32<base32::Standard, policy::Unpadded, policy::Lower, policy::Strict>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::Unpadded, policy::Lower, policy::Strict>>(),
+                make::<base32::Base32<base32::Standard, policy::Unpadded, policy::Upper, policy::Mixed>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::Unpadded, policy::Upper, policy::Mixed>>(),
+                make::<base32::Base32<base32::Standard, policy::Padded, policy::Upper, policy::Strict>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::Padded, policy::Upper, policy::Strict>>(),
+                make::<base32::Base32<base32::Standard, policy::PaddedOptional, policy::Upper, policy::Mixed>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::PaddedOptional, policy::Upper, policy::Mixed>>(),
+                make::<base32::Base32<base32::ExtendedHex, policy::Padded, policy::Lower, policy::Strict>>(),
+            ];
+            #[allow(dead_code)]
+            pub const B64: [Entry; 6] = [
+                make::<$library::Base64>(),
+                make::<$library::Base64Url>(),
+                make::<$library::Base64Unpadded>(),
+                make::<$library::Base64UrlUnpadded>(),
+                make::<base64::Base64<base64::Standard, policy::PaddedOptional>>(),
+                make::<base64::Base64<base64::UrlSafe, policy::PaddedOptional>>(),
+            ];
+        }
+    };
+}
+
+@@MODULES@@
+
+fn encoding(group: &str, p: usize) -> data_encoding::Encoding {
+    use data_encoding::*;
+    match (group,p) {
+        ("hex", 0) => HEXLOWER_PERMISSIVE,
+        ("hex", 1) => HEXLOWER,
+        ("hex", 2) => HEXUPPER,
+        ("b32", 0 | 6 | 8) => BASE32,
+        ("b32", 1 | 7 | 9 | 10) => BASE32HEX,
+        ("b32", 2 | 4) => BASE32_NOPAD,
+        ("b32", 3 | 5) => BASE32HEX_NOPAD,
+        ("b64", 0 | 4) => BASE64,
+        ("b64", 1 | 5) => BASE64URL,
+        ("b64", 2) => BASE64_NOPAD,
+        ("b64", 3) => BASE64URL_NOPAD,
+        _ => unreachable!(),
+    }
+}
+
+fn wire(group: &str, p: usize, input: &[u8]) -> Vec<u8> {
+    let text = encoding(group,p).encode(input);
+    if group == "b32" && matches!(p, 2 | 3 | 10) { text.to_ascii_lowercase().into_bytes() } else { text.into_bytes() }
+}
+
+fn bytes(size: usize, mut state: u32) -> Vec<u8> {
+    (0..size).map(|_| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 24) as u8
+    }).collect()
+}
+
+type Peer = (&'static str, Entry);
+
+fn allows_optional_padding(group: &str, profile: usize) -> bool {
+    (group == "b64" && profile >= 4) || (group == "b32" && matches!(profile, 8 | 9))
+}
+
+fn check(mode: Mode, group: &str, p: usize, peers: &[Peer]) {
+    let encoded_path = !mode.is_encode();
+    let fixtures = bytes(1120, 31);
+    let chunk = stream_chunk(0);
+    for n in (0..=134).chain([159, 160, 161, 255, 256, 257, 1024]) {
+        for offset in [0, 1, 15, 31, 63] {
+            let raw = &fixtures[offset..offset+n];
+            let coded = wire(group,p,raw);
+            let (input, target) = if encoded_path { (&coded[..],raw) } else { (raw,&coded[..]) };
+            let cap = if mode == Mode::InPlace { input.len() } else { target.len() };
+            for (name, peer) in peers {
+                let mut out = vec![0xba; offset+cap+8];
+                let written = (peer.run)(mode,input,&mut out[offset..offset+cap],chunk);
+                if mode == Mode::Validate {
+                    assert_eq!(written,input.len());
+                } else {
+                    assert_eq!(&out[offset..offset+written], target, "{name} {group} {p} {n} {offset}");
+                }
+                assert!(out[..offset].iter().chain(&out[offset+cap..]).all(|&x| x == 0xba));
+            }
+        }
+    }
+
+    if mode == Mode::InPlace {
+        for size in (1..=40).chain([63, 64, 65, 255, 256, 257]) {
+            let mut coded = wire(group, p, &fixtures[..size]);
+            let ranges = [0..coded.len().min(8), coded.len().saturating_sub(8)..coded.len()];
+            for index in ranges.into_iter().flatten() {
+                let original = coded[index];
+                for byte in [0, b'=', b'@', b'A', b'B', b'1', 0x80, 0xff] {
+                    coded[index] = byte;
+                    let expected = (peers[0].1.inspect_in_place)(&coded);
+                    for (name, implementation) in &peers[1..] {
+                        assert_eq!((implementation.inspect_in_place)(&coded), expected,
+                            "in-place {name} {group} {p} {size} {index} {byte}");
+                    }
+                }
+                coded[index] = original;
+            }
+        }
+        return;
+    }
+    if mode == Mode::Format {
+        for size in [0, 32, 48, 49, 767, 768, 769, 771, 772, 773, 793, 1535, 1536, 1537, 1550, 16384] {
+            let raw = bytes(size, 1987);
+            let expected = wire(group, p, &raw);
+            let mut output = vec![0xfa; expected.len() + 3];
+            for (name, peer) in peers {
+                let written = (peer.run)(Mode::Format, &raw, &mut output[1..expected.len() + 1], 0);
+                assert_eq!(written, expected.len(), "{name} formatted length for {size}");
+                assert_eq!(&output[1..written + 1], expected, "{name} formatted bytes for {size}");
+                assert_eq!((output[0], output[written + 1]), (0xfa, 0xfa));
+            }
+        }
+        return;
+    }
+    if !matches!(mode,Mode::Decode|Mode::Validate) { return; }
+    if allows_optional_padding(group, p) {
+        for n in 0..=138 {
+            let raw = &fixtures[..n];
+            let padded = wire(group,p,raw);
+            let unpadded = padded.split(|&symbol| symbol==b'=').next().unwrap();
+            for (name, peer) in peers {
+                let mut output = vec![0;n];
+                let count = (peer.run)(mode, unpadded, &mut output, 0);
+                if mode == Mode::Validate {
+                    assert_eq!(count, unpadded.len());
+                } else {
+                    assert_eq!(&output[..count], raw, "optional padding {name} {group} p={p} size={n}");
+                }
+            }
+        }
+    }
+
+    let raw = &fixtures[..360];
+    let coded = wire(group,p,raw);
+    let mut a = vec![0;raw.len()];
+    let mut b = vec![0;raw.len()];
+    let mut input = coded.clone();
+    for i in (0..64).chain([79,95,127,128,255,256]) {
+        for x in 0..=255 {
+            input[i] = x;
+            if mode == Mode::Validate {
+                let expected = (peers[0].1.exact_error)(&input);
+                for (name,peer) in &peers[1..] {
+                    assert_eq!((peer.exact_error)(&input),expected,"{name} {group} {p} {i} {x}");
+                }
+            } else {
+                let expected = (peers[0].1.inspect)(&input,&mut a);
+                for (name,peer) in &peers[1..] {
+                    let actual = (peer.inspect)(&input,&mut b);
+                    assert_eq!(actual,expected,"{name} {group} {p} {i} {x}");
+                    if let Ok(n) = actual { assert_eq!(a[..n],b[..n]); }
+                }
+            }
+        }
+        input[i] = coded[i];
+    }
+    // Exercise malformed inputs inside each newly specialized short window.
+    for n in 1..=18 {
+        let mut input = wire(group, p, &fixtures[..n]);
+        let mut scratch = vec![0; n];
+        for i in 0..input.len() {
+            let clean = input[i];
+            for x in 0..=255 {
+                input[i] = x;
+                if mode == Mode::Validate {
+                    let expected = (peers[0].1.exact_error)(&input);
+                    for (name, peer) in &peers[1..] {
+                        assert_eq!((peer.exact_error)(&input), expected, "{name} short {group} {p} n={n} index={i} byte={x}");
+                    }
+                } else {
+                    let expected = (peers[0].1.inspect)(&input, &mut scratch);
+                    let expected_bytes = expected.as_ref().ok().map(|&written| scratch[..written].to_vec());
+                    for (name, peer) in &peers[1..] {
+                        let actual = (peer.inspect)(&input, &mut scratch);
+                        assert_eq!(actual, expected, "{name} short {group} {p} n={n} index={i} byte={x}");
+                        if let (Some(target), Ok(written)) = (&expected_bytes, actual) {
+                            assert_eq!(&scratch[..written], target);
+                        }
+                    }
+                }
+            }
+            input[i] = clean;
+        }
+    }
+    for n in [31, 32, 33, 63, 64, 65, 95, 97, 127, 129, 160, 191, 255, 256, 257, 511] {
+        let mut encoded = wire(group, p, &fixtures[..n]);
+        let original = encoded.clone();
+        let mut scratch = vec![0; n];
+        for i in [0, 1, 15, 16, 31].into_iter().chain(encoded.len().saturating_sub(67)..encoded.len()) {
+            if i >= encoded.len() { continue; }
+            for byte in [0, b'=', b'@', 0x80, 0xff] {
+                encoded[i] = byte;
+                if mode == Mode::Validate {
+                    let wanted = (peers[0].1.exact_error)(&encoded);
+                    for (name, peer) in &peers[1..] {
+                        assert_eq!((peer.exact_error)(&encoded), wanted, "{name} edge {n} {i}");
+                    }
+                } else {
+                    let wanted = (peers[0].1.inspect)(&encoded, &mut scratch);
+                    for (name, peer) in &peers[1..] {
+                        assert_eq!((peer.inspect)(&encoded, &mut scratch), wanted, "{name} edge {n} {i}");
+                    }
+                }
+            }
+            encoded[i] = original[i];
+        }
+    }
+    for extra_eq in 0..=520 {
+        let mut input = coded.clone();
+        input.resize(input.len()+extra_eq,b'=');
+        let expected = (peers[0].1.exact_error)(&input);
+        for (name,peer) in &peers[1..] {
+            assert_eq!((peer.exact_error)(&input),expected,"{name} {group} {p} padding {extra_eq}");
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod guard {
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn getpagesize() -> i32;
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn mprotect(addr: *mut c_void, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut c_void, len: usize) -> i32;
+    }
+
+    pub struct Span {
+        allocation: *mut u8,
+        allocation_len: usize,
+        bytes: *mut u8,
+        len: usize,
+    }
+
+    impl Span {
+        pub fn new(len: usize, at_end: bool) -> Self {
+            const PRIVATE: i32 = 2;
+            #[cfg(target_os = "macos")]
+            const ANONYMOUS: i32 = 0x1000;
+            #[cfg(target_os = "linux")]
+            const ANONYMOUS: i32 = 0x20;
+            const READ_WRITE: i32 = 3;
+            // SAFETY: getpagesize has no arguments.
+            let page = unsafe { getpagesize() } as usize;
+            let end = (len.div_ceil(page).max(1) + 1) * page;
+            let allocation_len = end + page;
+            // SAFETY: Allocate accessible pages with one guard at either end.
+            let allocation = unsafe { mmap(std::ptr::null_mut(), allocation_len, READ_WRITE, PRIVATE | ANONYMOUS, -1, 0) }.cast::<u8>();
+            assert_ne!(allocation as usize, usize::MAX);
+            // SAFETY: The two guards belong to this mapping. All intervening
+            // pages stay readable and writable.
+            unsafe {
+                assert_eq!(mprotect(allocation.cast(), page, 0), 0);
+                assert_eq!(mprotect(allocation.add(end).cast(), page, 0), 0);
+            }
+            let offset = if at_end { end - len } else { page };
+            // SAFETY: Offset lies in the accessible portion, or at one past it for a zero-length view.
+            let bytes = unsafe { allocation.add(offset) };
+            Self { allocation, allocation_len, bytes, len }
+        }
+
+        pub fn as_mut(&mut self) -> &mut [u8] {
+            // SAFETY: The requested span is within the read/write pages.
+            unsafe { std::slice::from_raw_parts_mut(self.bytes, self.len) }
+        }
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            // SAFETY: This object owns precisely these mapped pages.
+            assert_eq!(unsafe { munmap(self.allocation.cast(), self.allocation_len) }, 0);
+        }
+    }
+}
+
+fn check_guard_edges(group: &str, p: usize, mode: Mode, peers: &[Peer]) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    for size in [1, 2, 3, 7, 9, 11, 15, 16, 17, 23, 24, 25, 31, 32, 33, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 255, 256, 257, 511, 1024] {
+        let raw = bytes(size, 91);
+        let coded = wire(group, p, &raw);
+        let (input, expected) = if mode.is_encode() { (&raw[..], &coded[..]) } else { (&coded[..], &raw[..]) };
+        for end in [false, true] {
+            let mut read_page = guard::Span::new(input.len(), end);
+            read_page.as_mut().copy_from_slice(input);
+            let mut write_page = guard::Span::new(if mode == Mode::InPlace { input.len() } else { expected.len() }, end);
+            for (name, implementation) in peers {
+                let written = (implementation.run)(mode, read_page.as_mut(), write_page.as_mut(), 0);
+                if mode == Mode::Validate {
+                    assert_eq!(written, input.len());
+                } else {
+                    assert_eq!(&write_page.as_mut()[..written], expected, "guarded {name} {group} {p} {size}");
+                }
+            }
+        }
+    }
+}
+
+fn check_stream_errors(group: &str, p: usize, peers: &[Peer]) {
+    let fixtures = bytes(120, 83);
+    for size in 1..=15 {
+        let baseline = wire(group,p,&fixtures[..size]);
+        for pending in 0..=baseline.len().min(7) {
+            let (first,next) = baseline.split_at(pending);
+            let max = next.len();
+            for where_error in [0, max/2, max.saturating_sub(1)] {
+                if where_error >= max { continue; }
+                for mutation in [b'=', b'@', 0x80, 0xff] {
+                    let mut changed = next.to_vec();
+                    changed[where_error] = mutation;
+                    for split in [0, max/2, max] {
+                        for cap in [0, 128] {
+                            let reference = (peers[0].1.stream_trace)(first, &changed, next, cap, split);
+                            for (name, variant) in &peers[1..] {
+                                let actual = (variant.stream_trace)(first, &changed, next, cap, split);
+                                assert_eq!(actual, reference, "stream {name} {group} {p} {pending} {split} {cap} {mutation}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_large_aligned(peers: &[Peer]) {
+    for size in [8 * 1024 * 1024, 8 * 1024 * 1024 + 1] {
+        let raw = bytes(size, 33);
+        let expected = wire("hex", 0, &raw);
+        for offset in [0, 1] {
+            let mut out = vec![0xba; expected.len() + 128];
+            let start = out.as_ptr().align_offset(64) + offset;
+            let end = start + expected.len();
+            for (name, implementation) in peers {
+                let written = (implementation.run)(Mode::Encode, &raw, &mut out[start..end], 0);
+                assert_eq!(written, expected.len());
+                assert_eq!(&out[start..end], &expected, "large aligned output for {name}");
+                assert!(out[..start].iter().chain(&out[end..]).all(|&x| x == 0xba));
+            }
+        }
+    }
+}
+
+fn periodic_input(size: usize, keep: usize, seed: u32) -> Vec<u8> {
+    let mut raw = bytes(size, seed);
+    for (index, value) in raw[..keep.min(size)].iter_mut().enumerate() {
+        *value = [0x3c, 0xfe, 0xff][index % 3];
+    }
+    raw
+}
+
+fn check_periodic_prefix(p: usize, peers: &[Peer]) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    for size in [4095, 4096, 4097, 4127, 4224, 4225, 8192, 16384] {
+        for keep in [0, 5, 6, 31, 32, 63, 64, 95, 96, 97, 191, 192, 193, size - 1, size] {
+            let sample = periodic_input(size, keep, 175);
+            let expected = wire("b64", p, &sample);
+            let mut guarded_input = guard::Span::new(size, true);
+            guarded_input.as_mut().copy_from_slice(&sample);
+            let mut guarded_output = guard::Span::new(expected.len(), true);
+            for (name, peer) in peers {
+                let written = (peer.run)(Mode::Encode, guarded_input.as_mut(), guarded_output.as_mut(), 0);
+                assert_eq!(written, expected.len(), "{name} {p} {size} {keep}");
+                assert_eq!(guarded_output.as_mut(), expected, "{name} {p} {size} {keep}");
+            }
+        }
+    }
+}
+
+fn check_case_switch(peers: &[Peer]) {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    for size in [63, 64, 65, 127, 128, 129, 511, 1024] {
+        let fixture = bytes(size, 671);
+        let text = wire("hex", 0, &fixture);
+        for switch in [0, 1, 15, 31, 32, 33, 63, 64, 65, 127, text.len()] {
+            if switch > text.len() { continue; }
+            let mut input = guard::Span::new(text.len(), true);
+            input.as_mut().copy_from_slice(&text);
+            for byte in &mut input.as_mut()[switch..] { byte.make_ascii_uppercase(); }
+            let mut output = guard::Span::new(size, true);
+            for (name, peer) in peers {
+                let written = (peer.run)(Mode::Decode, input.as_mut(), output.as_mut(), 0);
+                assert_eq!(written, size, "{name} {size} {switch}");
+                assert_eq!(output.as_mut(), fixture, "{name} {size} {switch}");
+            }
+        }
+    }
+}
+
+fn time_case(group: &str, p: usize, mode: Mode, size: usize, offset: usize, stage: usize, peers: &[Peer]) {
+    let seed = 37 + size as u32;
+    let raw_bytes = match std::env::var("BASES_INPUT_PATTERN").as_deref() {
+        Ok("periodic") => periodic_input(size, size, seed),
+        Ok("mixed") => periodic_input(size, size * 3 / 4, seed),
+        Ok("bait") => periodic_input(size, 6, seed),
+        _ => bytes(size, seed),
+    };
+    let mut coded_bytes = wire(group, p, &raw_bytes);
+    if let Ok(policy) = std::env::var("BASES_HEX_CASE") {
+        assert_eq!((group, p), ("hex", 0));
+        for (i, c) in coded_bytes.iter_mut().enumerate() {
+            if policy == "upper" || i / 64 % 2 == 1 { c.make_ascii_uppercase(); }
+        }
+    }
+    if std::env::var_os("BASES_WIRE_UNPADDED").is_some() {
+        assert!(!mode.is_encode() && allows_optional_padding(group, p));
+        let end = coded_bytes.iter().rposition(|&byte| byte != b'=').map_or(0, |index| index + 1);
+        coded_bytes.truncate(end);
+    }
+    let make_layout = |n: usize| {
+        let alloc = vec![0; n + offset + 64];
+        let start = alloc.as_ptr().align_offset(64) + offset;
+        (alloc, start)
+    };
+    let (mut raw, raw_start) = make_layout(raw_bytes.len());
+    let (mut coded, code_start) = make_layout(coded_bytes.len());
+    raw[raw_start..raw_start + raw_bytes.len()].copy_from_slice(&raw_bytes);
+    coded[code_start..code_start + coded_bytes.len()].copy_from_slice(&coded_bytes);
+    let coded = &mut coded[code_start..code_start + coded_bytes.len()];
+    if matches!(mode, Mode::Reject | Mode::ValidateReject) {
+        coded[stage] = 0xff;
+    }
+    let input = if mode.is_encode() { &raw[raw_start..raw_start + size] } else { &*coded };
+    let cap = if mode.is_encode() || mode == Mode::InPlace { coded.len() } else { size };
+    let (mut out, out_start) = make_layout(cap);
+    let output = &mut out[out_start..out_start + cap];
+    let budget: usize = std::env::var("BASES_BUDGET").map_or(4_000_000, |value| value.parse().unwrap());
+    let rounds = (budget / size.max(1)).clamp(4, 150_000);
+    let repeats = std::env::var("BASES_REPEAT").map_or(7, |value| value.parse().unwrap());
+    let consume = std::env::var_os("BASES_CONSUME").is_some();
+    let chunk = stream_chunk(0);
+    let corpus: Vec<_> = if std::env::var_os("BASES_DIVERSE").is_some() {
+        (0..256).map(|index| {
+            let raw = bytes(size, (size as u32).wrapping_add(index * 131071));
+            let payload = if mode.is_encode() { raw } else { wire(group, p, &raw) };
+            let (mut alloc, start) = make_layout(payload.len());
+            alloc[start..start + payload.len()].copy_from_slice(&payload);
+            (alloc, start, payload.len())
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let mut batch: Vec<_> = if mode == Mode::InPlace && std::env::var_os("BASES_NATIVE_IN_PLACE").is_some() {
+        let count = (32768 / input.len().max(1)).clamp(8, 256);
+        (0..count).map(|_| make_layout(input.len())).collect()
+    } else {
+        Vec::new()
+    };
+    for repetition in 0..=repeats {
+        for position in 0..peers.len() {
+            let position = if repetition % 2 == 0 { position } else { peers.len() - 1 - position };
+            let (name, peer) = peers[(repetition + position) % peers.len()];
+            let start = Instant::now();
+            let elapsed = if !batch.is_empty() {
+                let mut elapsed = std::time::Duration::ZERO;
+                let mut remaining = rounds;
+                while remaining != 0 {
+                    let take = remaining.min(batch.len());
+                    for (sample, offset) in &mut batch[..take] {
+                        sample[*offset..*offset + input.len()].copy_from_slice(input);
+                    }
+                    let native_start = Instant::now();
+                    for (sample, offset) in &mut batch[..take] {
+                        let bytes = &mut sample[*offset..*offset + input.len()];
+                        black_box((peer.native_in_place)(black_box(bytes)));
+                        black_box(&*bytes);
+                    }
+                    elapsed += native_start.elapsed();
+                    remaining -= take;
+                }
+                elapsed
+            } else if corpus.is_empty() {
+                for _ in 0..rounds {
+                    let count = (peer.run)(mode, black_box(input), black_box(output), chunk);
+                    black_box(count);
+                    black_box(&*output);
+                    if consume {
+                        black_box(output[..count].iter().map(|&byte| u64::from(byte)).sum::<u64>());
+                    }
+                }
+                start.elapsed()
+            } else {
+                for index in 0..rounds {
+                    let (payload, start, len) = &corpus[index & 255];
+                    let input = &payload[*start..*start + *len];
+                    let count = (peer.run)(mode, black_box(input), black_box(output), chunk);
+                    black_box(count);
+                    black_box(&*output);
+                }
+                start.elapsed()
+            };
+            let ns = elapsed.as_secs_f64() * 1e9 / rounds as f64;
+            if repetition != 0 {
+                println!("{group}\t{p}\t{}\t{size}\t{offset}\t{stage}\t{repetition}\t{name}\t{ns:.6}", mode.name());
+            }
+        }
+    }
+}
+
+fn parse_values(key: &str, default: &[usize]) -> Vec<usize> {
+    match std::env::var(key) {
+        Ok(value) => value.split(',').map(|entry| entry.parse().expect("integer list")).collect(),
+        Err(_) => default.to_vec(),
+    }
+}
+
+fn group(group: &str, p: usize, mode: Mode, all: &[Peer], perf: bool) {
+    let only = std::env::var("BASES_ONLY").unwrap_or_default();
+    if !only.is_empty() && !only.split(',').any(|entry| entry == format!("{group}-{}", mode.name())) {
+        return;
+    }
+    let expected = std::env::var("BASES_CANDIDATE").unwrap_or_default();
+    let requested = std::env::var("BASES_PEERS").unwrap_or_else(|_| expected.clone());
+    if requested.is_empty() || (!expected.is_empty() && !all.iter().any(|(name, _)| *name == expected)) {
+        return;
+    }
+    let peers: Vec<Peer> = all.iter()
+        .filter(|(name, _)| *name == "stock" || *name == "twin" || requested.split(',').any(|want| want == *name))
+        .copied().collect();
+    assert_eq!(peers.len(), 2 + requested.split(',').count(), "{group} {}", mode.name());
+    let when_streaming = std::env::var("BASES_STREAM").is_ok();
+    let verify_only = std::env::args().any(|a| a == "--verify-only");
+    let check_only = std::env::var("BASES_SKIP_CHECK").is_err();
+    if check_only {
+        check(mode, group, p, &peers);
+        if std::env::var("BASES_VERIFY_GUARDS").is_ok() {
+            check_guard_edges(group, p, mode, &peers);
+        }
+        if mode == Mode::Decode {
+            check_stream_errors(group,p,&peers);
+        }
+        if group == "hex" && mode == Mode::Encode && p == 0 {
+            check_large_aligned(&peers);
+        }
+        if group == "b64" && mode == Mode::Encode && std::env::var_os("BASES_VERIFY_LARGE").is_some() {
+            check_periodic_prefix(p, &peers);
+        }
+        if group == "hex" && mode == Mode::Decode && p == 0 {
+            check_case_switch(&peers);
+        }
+        if mode == Mode::Decode {
+            for adjacent_mode in [Mode::Uninit, Mode::StreamDecode, Mode::InPlace] {
+                check(adjacent_mode, group, p, &peers);
+            }
+        } else if mode == Mode::Encode {
+            check(Mode::StreamEncode, group, p, &peers);
+            if std::env::var_os("BASES_VERIFY_LARGE").is_some() {
+                for chunk in [1, 2, 3, 4, 5, 7, 10, 16] {
+                    for size in 0..=33 {
+                        let raw = bytes(size, 118);
+                        let encoded = wire(group, p, &raw);
+                        for (name, peer) in &peers {
+                            let mut output = vec![0xba; encoded.len() + 2];
+                            let written = (peer.run)(Mode::StreamEncode, &raw, &mut output[1..encoded.len() + 1], chunk);
+                            assert_eq!(written, encoded.len());
+                            assert_eq!(&output[1..1 + written], encoded, "{name} {group} {p} {chunk} {size}");
+                            assert_eq!((output[0], output[written + 1]), (0xba, 0xba));
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("verified {expected} {group} {p} {}", mode.name());
+    }
+    let profiles = parse_values("BASES_PROFILES", &[]);
+    if verify_only || (!profiles.is_empty() && !profiles.contains(&p)) || (profiles.is_empty() && !perf) {
+        return;
+    }
+    let sizes = parse_values("BASES_SIZES", &[1, 2, 6, 8, 9, 12, 16, 24, 32, 63, 128, 256, 1024, 4096, 16384]);
+    let offsets = parse_values("BASES_OFFSETS", &[0]);
+    let timed = if when_streaming {
+        if mode == Mode::Decode { Mode::StreamDecode } else { Mode::StreamEncode }
+    } else {
+        mode
+    };
+    if std::env::var_os("BASES_REJECT_ONLY").is_none() {
+        for &size in &sizes {
+            for &offset in &offsets {
+                time_case(group, p, timed, size, offset, 0, &peers);
+            }
+        }
+    }
+    if std::env::var("BASES_REJECT").is_ok() && matches!(mode, Mode::Decode | Mode::Validate) {
+        let reject = if mode == Mode::Decode { Mode::Reject } else { Mode::ValidateReject };
+        for &stage in &[0, 15, 16, 31, 32, 63, 127, 511] {
+            time_case(group, p, reject, 1024, 0, stage, &peers);
+        }
+    }
+}
+
+fn main() {
+    println!("codec\tprofile\tmode\tsize\toffset\tstage\trepetition\tvariant\tns");
+    @@GROUPS@@
+}
