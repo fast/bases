@@ -33,6 +33,10 @@ use x86_arch::_mm_cmpeq_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm_cvtsi128_si32;
 use x86_arch::_mm_extract_epi16;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_insert_epi16;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_loadl_epi64;
 use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_madd_epi16;
 use x86_arch::_mm_maddubs_epi16;
@@ -124,7 +128,7 @@ pub fn encode<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> Option<(usize, usize)> {
-    if input.len() < 16 || output.len() < 16 {
+    if input.len() < 10 || output.len() < 16 {
         return Some((0, 0));
     }
 
@@ -410,6 +414,23 @@ fn encode_chunk_16<const EXTENDED_HEX: bool>(
     _mm_add_epi8(indices, _mm_shuffle_epi8(offset_lut, key))
 }
 
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+fn encode_ten<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
+    block: &[u8; 10],
+    dst: &mut [MaybeUninit<u8>; 16],
+) {
+    let (layout, em, eml, om, oml, cut, lut) = encode_128_consts::<EXTENDED_HEX, UPPERCASE>();
+    // SAFETY: The array supplies eight bytes for the low half.
+    let low = unsafe { _mm_loadl_epi64(block.as_ptr().cast()) };
+    let high = i16::from_le_bytes([block[8], block[9]]);
+    let raw = _mm_insert_epi16::<4>(low, i32::from(high));
+    let ascii = encode_chunk_16::<EXTENDED_HEX>(raw, layout, em, eml, om, oml, cut, lut);
+    // SAFETY: The destination is a complete sixteen-byte array.
+    unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), ascii) };
+}
+
 #[cfg(not(target_feature = "avx2"))]
 #[target_feature(enable = "ssse3")]
 fn encode_ssse3<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
@@ -451,83 +472,85 @@ fn encode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    let chunks = (input.len() / 20).min(output.len() / 32);
-    let mut input_index = chunks * 20;
-    let mut output_index = chunks * 32;
+    // Count complete five-byte groups before choosing the vector width.
+    let quanta = (input.len() / 5).min(output.len() / 8);
+    let chunks = quanta / 4;
+
+    if chunks == 0 {
+        let (Some(first), Some(out)) = (input.first_chunk::<10>(), output.first_chunk_mut::<16>())
+        else {
+            return (0, 0);
+        };
+        encode_ten::<EXTENDED_HEX, UPPERCASE>(first, out);
+        // With three quanta, the middle quantum has identical output in both windows.
+        if let (Some(last), Some(out)) = (
+            input[5..].first_chunk::<10>(),
+            output[8..].first_chunk_mut::<16>(),
+        ) {
+            encode_ten::<EXTENDED_HEX, UPPERCASE>(last, out);
+            return (15, 24);
+        }
+        return (10, 16);
+    }
 
     let (w_shuf_128, em_128, eml_128, om_128, oml_128, cut_128, lut_128) =
         encode_128_consts::<EXTENDED_HEX, UPPERCASE>();
 
-    if chunks > 0 {
-        let lo_shuf = _mm_add_epi8(w_shuf_128, _mm_set1_epi8(6));
-        let shuf = _mm256_set_m128i(w_shuf_128, lo_shuf);
-        let edge_shuf = _mm256_set_m128i(lo_shuf, w_shuf_128);
-        let even_mask = _mm256_set_m128i(em_128, em_128);
-        let even_mul = _mm256_set_m128i(eml_128, eml_128);
-        let odd_mask = _mm256_set_m128i(om_128, om_128);
-        let odd_mul = _mm256_set_m128i(oml_128, oml_128);
-        let cutoff = _mm256_set_m128i(cut_128, cut_128);
-        let offset_lut = _mm256_set_m128i(lut_128, lut_128);
+    let lo_shuf = _mm_add_epi8(w_shuf_128, _mm_set1_epi8(6));
+    let shuf = _mm256_set_m128i(w_shuf_128, lo_shuf);
+    let edge_shuf = _mm256_set_m128i(lo_shuf, w_shuf_128);
+    let even_mask = _mm256_set_m128i(em_128, em_128);
+    let even_mul = _mm256_set_m128i(eml_128, eml_128);
+    let odd_mask = _mm256_set_m128i(om_128, om_128);
+    let odd_mul = _mm256_set_m128i(oml_128, oml_128);
+    let cutoff = _mm256_set_m128i(cut_128, cut_128);
+    let offset_lut = _mm256_set_m128i(lut_128, lut_128);
 
-        let in_ptr = input.as_ptr();
-        let out_ptr = output.as_mut_ptr().cast::<u8>();
-        let encode = |raw, layout| {
-            let w = _mm256_shuffle_epi8(raw, layout);
-            let even = _mm256_mulhi_epu16(_mm256_and_si256(w, even_mask), even_mul);
-            let odd = _mm256_mullo_epi16(_mm256_and_si256(w, odd_mask), odd_mul);
-            let indices = _mm256_or_si256(even, odd);
-            let key = if EXTENDED_HEX {
-                _mm256_subs_epu8(cutoff, indices)
-            } else {
-                _mm256_subs_epu8(indices, cutoff)
-            };
-            _mm256_add_epi8(indices, _mm256_shuffle_epi8(offset_lut, key))
+    let in_ptr = input.as_ptr();
+    let out_ptr = output.as_mut_ptr().cast::<u8>();
+    let encode = |raw, layout| {
+        let w = _mm256_shuffle_epi8(raw, layout);
+        let even = _mm256_mulhi_epu16(_mm256_and_si256(w, even_mask), even_mul);
+        let odd = _mm256_mullo_epi16(_mm256_and_si256(w, odd_mask), odd_mul);
+        let indices = _mm256_or_si256(even, odd);
+        let key = if EXTENDED_HEX {
+            _mm256_subs_epu8(cutoff, indices)
+        } else {
+            _mm256_subs_epu8(indices, cutoff)
         };
-        // First and last blocks never read beyond their 20-byte inputs.
-        let encode_edge = |chunk: usize| {
-            // SAFETY: Callers pass chunk < chunks, which bounds both reads and the write.
-            unsafe {
-                let src = in_ptr.add(chunk * 20);
-                let lo = _mm_loadu_si128(src.cast());
-                let hi = _mm_loadu_si128(src.add(4).cast());
-                let raw = _mm256_set_m128i(hi, lo);
-                _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, edge_shuf));
-            }
-        };
-
-        encode_edge(0);
-        if chunks > 1 {
-            let last = chunks - 1;
-            for chunk in 1..last {
-                // SAFETY: The load starts inside the input and ends before the last block ends.
-                // The chunk count also guarantees 32 writable bytes for this block.
-                unsafe {
-                    let raw = _mm256_loadu_si256(in_ptr.add(chunk * 20 - 6).cast());
-                    _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, shuf));
-                }
-            }
-            encode_edge(last);
-        }
-    }
-
-    if input_index + 16 <= input.len() && output_index + 16 <= output.len() {
-        // SAFETY: The guard above ensures `input_index + 16 <= input.len()`.
-        let raw = unsafe { _mm_loadu_si128(input.as_ptr().add(input_index).cast()) };
-        let ascii = encode_chunk_16::<EXTENDED_HEX>(
-            raw, w_shuf_128, em_128, eml_128, om_128, oml_128, cut_128, lut_128,
-        );
-        // SAFETY: The guard above ensures `output_index + 16 <= output.len()`.
+        _mm256_add_epi8(indices, _mm256_shuffle_epi8(offset_lut, key))
+    };
+    // At either edge, two overlapping 16-byte reads stay inside four quanta.
+    // A final partial block repeats whole quanta, so overlapping stores agree.
+    let encode_edge = |q: usize| {
+        // SAFETY: Every call has q + 4 <= quanta, so 20 bytes are readable
+        // starting at 5 * q and 32 bytes are writable starting at 8 * q.
         unsafe {
-            _mm_storeu_si128(
-                output.as_mut_ptr().cast::<u8>().add(output_index).cast(),
-                ascii,
-            )
-        };
-        input_index += 10;
-        output_index += 16;
+            let src = in_ptr.add(q * 5);
+            let lo = _mm_loadu_si128(src.cast());
+            let hi = _mm_loadu_si128(src.add(4).cast());
+            let raw = _mm256_set_m128i(hi, lo);
+            _mm256_storeu_si256(out_ptr.add(q * 8).cast(), encode(raw, edge_shuf));
+        }
+    };
+    encode_edge(0);
+    if chunks > 1 {
+        let last = chunks - 1;
+        for chunk in 1..last {
+            // SAFETY: The load starts inside the input and ends before the last block ends.
+            // The chunk count also guarantees 32 writable bytes for this block.
+            unsafe {
+                let raw = _mm256_loadu_si256(in_ptr.add(chunk * 20 - 6).cast());
+                _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, shuf));
+            }
+        }
+        encode_edge(last * 4);
+    }
+    if !quanta.is_multiple_of(4) {
+        encode_edge(quanta - 4);
     }
 
-    (input_index, output_index)
+    (quanta * 5, quanta * 8)
 }
 
 #[inline]

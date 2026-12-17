@@ -442,7 +442,7 @@ mod guard {
 
 fn check_guard_edges(group: &str, p: usize, mode: Mode, peers: &[Peer]) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    for size in [1, 2, 3, 7, 9, 11, 15, 16, 17, 23, 24, 25, 31, 32, 33, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 255, 256, 257, 511, 1024] {
+    for size in [1, 2, 3, 7, 9, 10, 11, 14, 15, 16, 17, 19, 20, 23, 24, 25, 29, 30, 31, 32, 33, 34, 35, 39, 40, 48, 63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 255, 256, 257, 511, 1024] {
         let raw = bytes(size, 91);
         let coded = wire(group, p, &raw);
         let (input, expected) = if mode.is_encode() { (&raw[..], &coded[..]) } else { (&coded[..], &raw[..]) };

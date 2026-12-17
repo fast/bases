@@ -86,18 +86,26 @@ def check_multipliers():
 
 def check_overlap():
     shuffle = (1, 0, 2, 1, 3, 2, 4, 3, 6, 5, 7, 6, 8, 7, 9, 8)
-    # First chunk retains the two original loads. The shift and increased
-    # indices cancel in its lower lane. Each later load starts six bytes early.
-    first = [index + 6 - 6 for index in shuffle]
-    later = [-6 + index + 6 for index in shuffle]
-    upper = [-6 + 16 + index for index in shuffle]
-    assert first == later == list(shuffle)
-    assert upper == [10 + index for index in shuffle]
-    for chunks in range(1, 33):
-        size = (chunks - 1) * 20 + 26
-        for chunk in range(1, chunks):
-            start = chunk * 20 - 6
-            assert 0 <= start <= start + 32 <= size
+    # The two 16-byte loads start at offsets 0 and 4. The upper lane
+    # skips six bytes. A single 32-byte load starts six bytes earlier.
+    edge = list(shuffle) + [4 + 6 + index for index in shuffle]
+    middle = [-6 + 6 + index for index in shuffle] + [-6 + 16 + index for index in shuffle]
+    assert edge == middle == list(shuffle) + [10 + index for index in shuffle]
+    for groups in range(2, 129):
+        width = 2 if groups < 4 else 4
+        blocks, tail = divmod(groups, width)
+        starts = list(range(0, blocks * width, width))
+        if tail:
+            starts.append(groups - width)
+        covered = set()
+        for start in starts:
+            if width == 4 and 0 < start < (blocks - 1) * width:
+                load = start * 5 - 6
+                assert 0 <= load and load + 32 <= groups * 5
+            assert (start + width) * 5 <= groups * 5
+            assert (start + width) * 8 <= groups * 8
+            covered.update(range(start, start + width))
+        assert covered == set(range(groups))
 
 
 def check_packing():
