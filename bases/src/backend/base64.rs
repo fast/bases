@@ -188,6 +188,12 @@ pub fn encode<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
     let required = encoded_len::<PADDED>(input.len()).expect("encoded length overflow");
     assert!(output.len() >= required, "output buffer too small");
 
+    if input.len() < 3 {
+        return encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, 0, 0);
+    }
+    if input.len() == 3 {
+        return encode_quantum::<URL_SAFE_ALPHABET>(input, output);
+    }
     let (input_index, output_index) = arch::encode::<URL_SAFE_ALPHABET>(input, output);
     encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, input_index, output_index)
 }
