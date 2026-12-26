@@ -28,9 +28,13 @@ use x86_arch::__m128i;
 use x86_arch::__m256i;
 use x86_arch::_mm_add_epi8;
 use x86_arch::_mm_and_si128;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_blend_epi16;
 use x86_arch::_mm_cmpeq_epi8;
 use x86_arch::_mm_cmpgt_epi8;
 use x86_arch::_mm_cvtsi128_si32;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_loadl_epi64;
 use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_madd_epi16;
 use x86_arch::_mm_maddubs_epi16;
@@ -43,6 +47,8 @@ use x86_arch::_mm_set1_epi32;
 use x86_arch::_mm_setr_epi8;
 use x86_arch::_mm_setzero_si128;
 use x86_arch::_mm_shuffle_epi8;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_slli_si128;
 use x86_arch::_mm_srli_epi16;
 use x86_arch::_mm_srli_si128;
 use x86_arch::_mm_storel_epi64;
@@ -133,7 +139,7 @@ pub fn encode<const URL_SAFE_ALPHABET: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    if input.len() < 16 || output.len() < 16 {
+    if input.len() < 12 || output.len() < 16 {
         return (0, 0);
     }
 
@@ -392,29 +398,40 @@ fn encode_avx2<const URL_SAFE_ALPHABET: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    if input.len() < 24 {
-        if input.len() < 16 || output.len() < 16 {
-            return (0, 0);
-        }
-
-        let (shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut) =
-            encode_128_consts::<URL_SAFE_ALPHABET>();
-        // SAFETY: The guards above ensure one readable and one writable 16-byte slice.
-        let raw = unsafe { _mm_loadu_si128(input.as_ptr().cast()) };
-        let ascii = encode_chunk_12(raw, shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut);
-        // SAFETY: The length guard checked 16 writable bytes.
-        unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), ascii) };
-        return (12, 16);
-    }
-
-    let chunks = (input.len() / 24).min(output.len() / 32);
-    let mut input_index = chunks * 24;
-    let mut output_index = chunks * 32;
-
+    let groups = (input.len() / 3).min(output.len() / 4);
+    let chunks = groups / 8;
+    let in_ptr = input.as_ptr();
+    let out_ptr = output.as_mut_ptr().cast::<u8>();
     let (sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128) =
         encode_128_consts::<URL_SAFE_ALPHABET>();
 
-    if chunks > 0 {
+    // The caller provides four complete groups at offset q.
+    let small = |q: usize| {
+        // SAFETY: The two loads cover exactly twelve input bytes.
+        let src = unsafe { in_ptr.add(q * 3) };
+        // SAFETY: The first eight bytes are within the four groups.
+        let low = unsafe { _mm_loadl_epi64(src.cast()) };
+        // SAFETY: Bytes 4 through 11 lie in the four input groups.
+        let high = unsafe { _mm_loadl_epi64(src.add(4).cast()) };
+        let raw = _mm_blend_epi16::<0x30>(low, _mm_slli_si128::<4>(high));
+        let ascii = encode_chunk_12(
+            raw, sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128,
+        );
+        // SAFETY: Four complete groups provide sixteen output bytes.
+        unsafe { _mm_storeu_si128(out_ptr.add(q * 4).cast(), ascii) };
+    };
+    if chunks == 0 {
+        if groups < 4 {
+            return (0, 0);
+        }
+        small(0);
+        if groups >= 5 {
+            small(groups - 4);
+            return (groups * 3, groups * 4);
+        }
+        return (12, 16);
+    }
+    {
         let low_shuf = _mm_add_epi8(sh_128, _mm_set1_epi8(4));
         let shuf = _mm256_set_m128i(sh_128, low_shuf);
         let edge_shuf = _mm256_set_m128i(low_shuf, sh_128);
@@ -426,8 +443,6 @@ fn encode_avx2<const URL_SAFE_ALPHABET: bool>(
         let c25 = _mm256_set_m128i(c25_128, c25_128);
         let offset_lut = _mm256_set_m128i(lut_128, lut_128);
 
-        let in_ptr = input.as_ptr();
-        let out_ptr = output.as_mut_ptr().cast::<u8>();
         let encode = |raw, layout| {
             let w = _mm256_shuffle_epi8(raw, layout);
             let t0 = _mm256_mulhi_epu16(_mm256_and_si256(w, mask0), mul0);
@@ -438,14 +453,14 @@ fn encode_avx2<const URL_SAFE_ALPHABET: bool>(
             _mm256_add_epi8(indices, _mm256_shuffle_epi8(offset_lut, key))
         };
         // First and last blocks never read beyond their 24-byte inputs.
-        let encode_edge = |chunk: usize| {
-            // SAFETY: Callers pass chunk < chunks, which bounds both reads and the write.
+        let encode_edge = |q: usize| {
+            // SAFETY: Callers pass q + 8 <= groups, which bounds both reads and the write.
             unsafe {
-                let src = in_ptr.add(chunk * 24);
+                let src = in_ptr.add(q * 3);
                 let lo = _mm_loadu_si128(src.cast());
                 let hi = _mm_loadu_si128(src.add(8).cast());
                 let raw = _mm256_set_m128i(hi, lo);
-                _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, edge_shuf));
+                _mm256_storeu_si256(out_ptr.add(q * 4).cast(), encode(raw, edge_shuf));
             }
         };
 
@@ -460,28 +475,14 @@ fn encode_avx2<const URL_SAFE_ALPHABET: bool>(
                     _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, shuf));
                 }
             }
-            encode_edge(last);
+            encode_edge(last * 8);
+        }
+
+        if !groups.is_multiple_of(8) {
+            encode_edge(groups - 8);
         }
     }
-
-    if input_index + 16 <= input.len() && output_index + 16 <= output.len() {
-        // SAFETY: The guard above ensures `input_index + 16 <= input.len()`.
-        let raw = unsafe { _mm_loadu_si128(input.as_ptr().add(input_index).cast()) };
-        let ascii = encode_chunk_12(
-            raw, sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128,
-        );
-        // SAFETY: The guard above ensures `output_index + 16 <= output.len()`.
-        unsafe {
-            _mm_storeu_si128(
-                output.as_mut_ptr().cast::<u8>().add(output_index).cast(),
-                ascii,
-            )
-        };
-        input_index += 12;
-        output_index += 16;
-    }
-
-    (input_index, output_index)
+    (groups * 3, groups * 4)
 }
 
 #[inline]

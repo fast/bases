@@ -68,6 +68,8 @@ use x86_arch::_mm256_adds_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_and_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_andnot_si256;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_castsi256_si128;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_extracti128_si256;
@@ -182,9 +184,15 @@ pub fn decode<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRICT_CASE
             // SAFETY: `target_feature = "avx2"` is enabled at compile time and `chunks_16` is
             // bounded by `input` and `output`.
             unsafe {
-                decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
-                    in_ptr, out_ptr, chunks_16, out_len,
-                )
+                if chunks_16 >= 12 {
+                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, true>(
+                        in_ptr, out_ptr, chunks_16, out_len,
+                    )
+                } else {
+                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, false>(
+                        in_ptr, out_ptr, chunks_16, out_len,
+                    )
+                }
             }
         }
 
@@ -194,9 +202,15 @@ pub fn decode<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRICT_CASE
                 // SAFETY: Runtime feature detection confirmed AVX2 support and `chunks_16` is
                 // bounded by `input` and `output`.
                 unsafe {
-                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
-                        in_ptr, out_ptr, chunks_16, out_len,
-                    )
+                    if chunks_16 >= 12 {
+                        decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, true>(
+                            in_ptr, out_ptr, chunks_16, out_len,
+                        )
+                    } else {
+                        decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, false>(
+                            in_ptr, out_ptr, chunks_16, out_len,
+                        )
+                    }
                 }
             } else if is_x86_feature_detected!("ssse3") {
                 // SAFETY: Runtime feature detection confirmed SSSE3 support and `chunks_16` is
@@ -251,7 +265,15 @@ pub fn decode_in_place<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
             // SAFETY: `target_feature = "avx2"` is enabled at compile time, `chunks_16 * 16 <=
             // buf.len()`, and each step loads its full input before writing fewer output bytes.
             unsafe {
-                decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(in_ptr, ptr, chunks_16, out_len)
+                if chunks_16 >= 12 {
+                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, true>(
+                        in_ptr, ptr, chunks_16, out_len,
+                    )
+                } else {
+                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, false>(
+                        in_ptr, ptr, chunks_16, out_len,
+                    )
+                }
             }
         }
 
@@ -261,9 +283,15 @@ pub fn decode_in_place<const EXTENDED_HEX: bool, const UPPERCASE: bool, const ST
                 // SAFETY: Runtime feature detection confirmed AVX2 support, `chunks_16 * 16 <=
                 // buf.len()`, and each step loads its full input before writing fewer output bytes.
                 unsafe {
-                    decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE>(
-                        in_ptr, ptr, chunks_16, out_len,
-                    )
+                    if chunks_16 >= 12 {
+                        decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, true>(
+                            in_ptr, ptr, chunks_16, out_len,
+                        )
+                    } else {
+                        decode_avx2::<EXTENDED_HEX, UPPERCASE, STRICT_CASE, false>(
+                            in_ptr, ptr, chunks_16, out_len,
+                        )
+                    }
                 }
             } else if is_x86_feature_detected!("ssse3") {
                 // SAFETY: Runtime feature detection confirmed SSSE3 support, `chunks_16 * 16 <=
@@ -836,7 +864,12 @@ unsafe fn store_20_avx2(out_ptr: *mut u8, res: __m256i) {
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STRICT_CASE: bool>(
+unsafe fn decode_avx2<
+    const EXTENDED_HEX: bool,
+    const UPPERCASE: bool,
+    const STRICT_CASE: bool,
+    const BATCH: bool,
+>(
     mut in_ptr: *const u8,
     mut out_ptr: *mut u8,
     chunks_16: usize,
@@ -889,7 +922,142 @@ unsafe fn decode_avx2<const EXTENDED_HEX: bool, const UPPERCASE: bool, const STR
                 zero,
             )
         };
-        for _ in 0..wide_32 {
+        if BATCH {
+            // Check the first vectors separately to report early errors promptly.
+            for _ in 0..wide_32.min(2) {
+                // SAFETY: Each wide chunk has 32 readable bytes and 26 writable bytes. Its input
+                // is fully loaded before the write, so in-place decoding cannot overtake the input.
+                let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
+                let Some(res) = decode(v) else {
+                    return done_16;
+                };
+                let lo = _mm256_castsi256_si128(res);
+                let hi = _mm256_extracti128_si256::<1>(res);
+                // SAFETY: The wide chunk count bounds both stores and pointer advances.
+                unsafe {
+                    _mm_storeu_si128(out_ptr.cast(), lo);
+                    _mm_storeu_si128(out_ptr.add(10).cast(), hi);
+                    in_ptr = in_ptr.add(32);
+                    out_ptr = out_ptr.add(20);
+                }
+                done_16 += 2;
+            }
+
+            let unpack = |v: __m256i| {
+                let (flag, vals) = if EXTENDED_HEX && STRICT_CASE {
+                    let letter = if UPPERCASE { b'A' } else { b'a' } as i8;
+                    let shifted = _mm256_sub_epi8(v, _mm256_set1_epi8(letter));
+                    // Letters saturate to slot 0. Digits use shuffle slots 1 through 10.
+                    // The gap above '9' maps to unused slots or forces the shuffle to zero.
+                    let key =
+                        _mm256_subs_epu8(shifted, _mm256_set1_epi8((191 - letter as i16) as i8));
+                    let digit = -(b'0' as i8);
+                    let correction = _mm_setr_epi8(
+                        10 - letter,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        digit,
+                        -128,
+                        -128,
+                        -128,
+                        -128,
+                        -128,
+                    );
+                    let ranks = _mm256_add_epi8(
+                        v,
+                        _mm256_shuffle_epi8(_mm256_set_m128i(correction, correction), key),
+                    );
+                    (ranks, ranks)
+                } else if EXTENDED_HEX {
+                    let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
+                    let required = _mm256_shuffle_epi8(hi_mask, hi);
+                    let allowed = _mm256_shuffle_epi8(lo_mask, v);
+                    let bad = _mm256_andnot_si256(allowed, required);
+                    let vals = _mm256_add_epi8(v, _mm256_shuffle_epi8(roll_tbl, hi));
+                    (bad, vals)
+                } else {
+                    let digits = _mm256_adds_epu8(
+                        _mm256_subs_epi8(v, _mm256_set1_epi8(b'2' as i8)),
+                        _mm256_set1_epi8(26),
+                    );
+                    let letter_input = if STRICT_CASE {
+                        v
+                    } else {
+                        _mm256_or_si256(v, _mm256_set1_epi8(0x20))
+                    };
+                    let bias = if STRICT_CASE && UPPERCASE { 37 } else { 5 };
+                    let letters = _mm256_subs_epi8(
+                        _mm256_add_epi8(letter_input, _mm256_set1_epi8(bias)),
+                        _mm256_set1_epi8(102),
+                    );
+                    // The valid candidate is at most 31. Both candidates are out of
+                    // range for an invalid byte, including non-ASCII bytes.
+                    let ranks = _mm256_min_epu8(digits, letters);
+                    (ranks, ranks)
+                };
+                let merged10 = _mm256_maddubs_epi16(vals, mul_0120);
+                let packed20 = _mm256_madd_epi16(merged10, pack_weights);
+                let q = _mm256_or_si256(packed20, _mm256_srli_epi64::<48>(packed20));
+                (flag, _mm256_shuffle_epi8(q, pack_shuf))
+            };
+            let invalid = |bits: __m256i| {
+                if EXTENDED_HEX && !STRICT_CASE {
+                    _mm256_testz_si256(bits, bits) == 0
+                } else {
+                    _mm256_testz_si256(bits, _mm256_set1_epi8(-32)) == 0
+                }
+            };
+            let put = |ptr: *mut u8, value| {
+                // SAFETY: Each wide chunk has room for two overlapping stores.
+                unsafe {
+                    _mm_storeu_si128(ptr.cast(), _mm256_castsi256_si128(value));
+                    _mm_storeu_si128(ptr.add(10).cast(), _mm256_extracti128_si256::<1>(value));
+                }
+            };
+            while wide_32 - done_16 / 2 >= 4 {
+                // Load all four vectors before writing in place.
+                let lanes: [(__m256i, __m256i); 4] = core::array::from_fn(|i| {
+                    // SAFETY: The batch has four complete vectors.
+                    unpack(unsafe { _mm256_loadu_si256(in_ptr.add(i * 32).cast()) })
+                });
+                // Check the combined mask before storing the batch.
+                if invalid(_mm256_or_si256(
+                    _mm256_or_si256(lanes[0].0, lanes[1].0),
+                    _mm256_or_si256(lanes[2].0, lanes[3].0),
+                )) {
+                    for (flag, value) in lanes {
+                        if invalid(flag) {
+                            return done_16;
+                        }
+                        // SAFETY: All inputs were loaded. Each output has space for the wide
+                        // stores.
+                        unsafe {
+                            put(out_ptr, value);
+                            out_ptr = out_ptr.add(20);
+                        }
+                        done_16 += 2;
+                    }
+                    unreachable!();
+                }
+                // SAFETY: All wide stores fit, and the input advances faster than the output.
+                unsafe {
+                    for (i, (_, value)) in lanes.into_iter().enumerate() {
+                        put(out_ptr.add(i * 20), value);
+                    }
+                    in_ptr = in_ptr.add(128);
+                    out_ptr = out_ptr.add(80);
+                }
+                done_16 += 8;
+            }
+        }
+        for _ in done_16 / 2..wide_32 {
             // SAFETY: Each wide chunk has 32 readable bytes and 26 writable bytes. Its input
             // is fully loaded before the write, so in-place decoding cannot overtake the input.
             let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };

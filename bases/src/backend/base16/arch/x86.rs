@@ -28,6 +28,8 @@ use x86_arch::__m256i;
 use x86_arch::_mm_add_epi8;
 use x86_arch::_mm_adds_epu8;
 use x86_arch::_mm_and_si128;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm_loadl_epi64;
 use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_maddubs_epi16;
 use x86_arch::_mm_max_epu8;
@@ -47,17 +49,19 @@ use x86_arch::_mm256_add_epi8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_and_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_cvtepu8_epi16;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_loadu_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_maddubs_epi16;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_max_epu8;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
+use x86_arch::_mm256_mullo_epi16;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_or_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_packus_epi16;
-#[cfg(any(feature = "std", target_feature = "avx2"))]
-use x86_arch::_mm256_permute2x128_si256;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 use x86_arch::_mm256_permute4x64_epi64;
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -84,7 +88,7 @@ pub fn encode<const UPPERCASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    if input.len() < 16 || output.len() < 32 {
+    if input.len() < 8 || output.len() < 16 {
         return (0, 0);
     }
 
@@ -124,31 +128,31 @@ pub fn decode<const UPPERCASE: bool, const STRICT_CASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    let chunks_32 = (input.len() / 32).min(output.len() / 16);
-    if chunks_32 == 0 {
+    let pairs = (input.len() / 2).min(output.len());
+    if pairs < 8 {
         return (0, 0);
     }
 
     let in_ptr = input.as_ptr();
     let out_ptr = output.as_mut_ptr().cast::<u8>();
-    let done_32 = {
+    let written = {
         #[cfg(target_feature = "avx2")]
         {
-            // SAFETY: `target_feature = "avx2"` is enabled at compile time and `chunks_32` is
+            // SAFETY: `target_feature = "avx2"` is enabled at compile time and `pairs` is
             // bounded by `input` and `output`.
-            unsafe { decode_avx2::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, chunks_32) }
+            unsafe { decode_windows::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, pairs) }
         }
 
         #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
         {
             if is_x86_feature_detected!("avx2") {
-                // SAFETY: Runtime feature detection confirmed AVX2 support and `chunks_32` is
+                // SAFETY: Runtime feature detection confirmed AVX2 support and `pairs` is
                 // bounded by `input` and `output`.
-                unsafe { decode_avx2::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, chunks_32) }
+                unsafe { decode_windows::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, pairs) }
             } else if is_x86_feature_detected!("ssse3") {
-                // SAFETY: Runtime feature detection confirmed SSSE3 support and `chunks_32` is
+                // SAFETY: Runtime feature detection confirmed SSSE3 support and `pairs` is
                 // bounded by `input` and `output`.
-                unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, chunks_32) }
+                unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, pairs) }
             } else {
                 let _ = (in_ptr, out_ptr);
                 0
@@ -161,44 +165,44 @@ pub fn decode<const UPPERCASE: bool, const STRICT_CASE: bool>(
             target_feature = "ssse3"
         ))]
         {
-            // SAFETY: `target_feature = "ssse3"` is enabled at compile time and `chunks_32` is
+            // SAFETY: `target_feature = "ssse3"` is enabled at compile time and `pairs` is
             // bounded by `input` and `output`.
-            unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, chunks_32) }
+            unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, out_ptr, pairs) }
         }
     };
 
-    (done_32 * 32, done_32 * 16)
+    (written * 2, written)
 }
 
 #[inline]
 pub fn decode_in_place<const UPPERCASE: bool, const STRICT_CASE: bool>(
     buf: &mut [u8],
 ) -> (usize, usize) {
-    let chunks_32 = buf.len() / 32;
-    if chunks_32 == 0 {
+    let pairs = buf.len() / 2;
+    if pairs < 8 {
         return (0, 0);
     }
 
     let ptr = buf.as_mut_ptr();
     let in_ptr = ptr.cast_const();
-    let done_32 = {
+    let written = {
         #[cfg(target_feature = "avx2")]
         {
-            // SAFETY: `target_feature = "avx2"` is enabled at compile time, `chunks_32 * 32 <=
+            // SAFETY: `target_feature = "avx2"` is enabled at compile time, `pairs * 2 <=
             // buf.len()`, and each step loads its full input before writing half as many bytes.
-            unsafe { decode_avx2::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, chunks_32) }
+            unsafe { decode_windows::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, pairs) }
         }
 
         #[cfg(all(not(target_feature = "avx2"), feature = "std"))]
         {
             if is_x86_feature_detected!("avx2") {
-                // SAFETY: Runtime feature detection confirmed AVX2 support, `chunks_32 * 32 <=
+                // SAFETY: Runtime feature detection confirmed AVX2 support, `pairs * 2 <=
                 // buf.len()`, and each step loads its full input before writing half as many bytes.
-                unsafe { decode_avx2::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, chunks_32) }
+                unsafe { decode_windows::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, pairs) }
             } else if is_x86_feature_detected!("ssse3") {
-                // SAFETY: Runtime feature detection confirmed SSSE3 support, `chunks_32 * 32 <=
+                // SAFETY: Runtime feature detection confirmed SSSE3 support, `pairs * 2 <=
                 // buf.len()`, and each step loads its full input before writing half as many bytes.
-                unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, chunks_32) }
+                unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, pairs) }
             } else {
                 let _ = (in_ptr, ptr);
                 0
@@ -211,13 +215,13 @@ pub fn decode_in_place<const UPPERCASE: bool, const STRICT_CASE: bool>(
             target_feature = "ssse3"
         ))]
         {
-            // SAFETY: `target_feature = "ssse3"` is enabled at compile time, `chunks_32 * 32 <=
+            // SAFETY: `target_feature = "ssse3"` is enabled at compile time, `pairs * 2 <=
             // buf.len()`, and each step loads its full input before writing half as many bytes.
-            unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, chunks_32) }
+            unsafe { decode_ssse3::<UPPERCASE, STRICT_CASE>(in_ptr, ptr, pairs) }
         }
     };
 
-    (done_32 * 32, done_32 * 16)
+    (written * 2, written)
 }
 
 #[inline]
@@ -288,28 +292,56 @@ fn encode_avx2<const UPPERCASE: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> (usize, usize) {
-    let chunks = (input.len() / 32).min(output.len() / 64);
-    let mut input_index = chunks * 32;
-    let mut output_index = chunks * 64;
-
+    let n = input.len().min(output.len() / 2);
     let hex_128 = hex_table_128::<UPPERCASE>();
-    if chunks > 0 {
-        let hex_tbl = _mm256_set_m128i(hex_128, hex_128);
+    let hex_tbl = _mm256_set_m128i(hex_128, hex_128);
+    let ptr = input.as_ptr();
+    let dst = output.as_mut_ptr().cast::<u8>();
+    if n < 16 {
+        if n < 8 {
+            return (0, 0);
+        }
+        let eight = |i: usize| {
+            // SAFETY: Each window contains eight bytes with room for sixteen output bytes.
+            unsafe {
+                let v = _mm_loadl_epi64(ptr.add(i).cast());
+                let (out, _) = encode_chunk_16(v, hex_128, _mm_set1_epi8(15));
+                _mm_storeu_si128(dst.add(2 * i).cast(), out);
+            }
+        };
+        eight(0);
+        if n > 8 {
+            eight(n - 8);
+        }
+        return (n, n * 2);
+    }
+    let sixteen = |i: usize| {
+        // SAFETY: Each window contains sixteen bytes with room for 32 output bytes.
+        unsafe {
+            let v = _mm_loadu_si128(ptr.add(i).cast());
+            let wide = _mm256_cvtepu8_epi16(v);
+            // Multiplication places each nibble in the low bits of its shuffle index after the
+            // shift.
+            let index = _mm256_srli_epi16::<4>(_mm256_mullo_epi16(wide, _mm256_set1_epi16(0x1001)));
+            _mm256_storeu_si256(dst.add(i * 2).cast(), _mm256_shuffle_epi8(hex_tbl, index));
+        }
+    };
+    let blocks = (n - 1) / 32;
+    if blocks > 0 {
         let mask_0f = _mm256_set1_epi8(0x0f);
         let mut in_ptr = input.as_ptr();
         let mut out_ptr = output.as_mut_ptr().cast::<u8>();
-        for _ in 0..chunks {
-            // SAFETY: `chunks * 32 <= input.len()`, so `in_ptr` is valid for 32 reads.
+        for _ in 0..blocks {
+            // SAFETY: `blocks * 32 <= input.len()`, so `in_ptr` is valid for 32 reads.
             let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
+            let v = _mm256_permute4x64_epi64::<0xd8>(v);
             let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask_0f);
             let lo = _mm256_and_si256(v, mask_0f);
             let hi_ascii = _mm256_shuffle_epi8(hex_tbl, hi);
             let lo_ascii = _mm256_shuffle_epi8(hex_tbl, lo);
-            let unp_lo = _mm256_unpacklo_epi8(hi_ascii, lo_ascii);
-            let unp_hi = _mm256_unpackhi_epi8(hi_ascii, lo_ascii);
-            let out0 = _mm256_permute2x128_si256::<0x20>(unp_lo, unp_hi);
-            let out1 = _mm256_permute2x128_si256::<0x31>(unp_lo, unp_hi);
-            // SAFETY: `chunks * 64 <= output.len()`, so `out_ptr` is valid for 64 writes and
+            let out0 = _mm256_unpacklo_epi8(hi_ascii, lo_ascii);
+            let out1 = _mm256_unpackhi_epi8(hi_ascii, lo_ascii);
+            // SAFETY: `blocks * 64 <= output.len()`, so `out_ptr` is valid for 64 writes and
             // advancing both pointers stays in bounds.
             unsafe {
                 _mm256_storeu_si256(out_ptr.cast(), out0);
@@ -319,20 +351,12 @@ fn encode_avx2<const UPPERCASE: bool>(
             }
         }
     }
-    if input_index + 16 <= input.len() && output_index + 32 <= output.len() {
-        // SAFETY: The guard above ensures `input_index + 16 <= input.len()`.
-        let v = unsafe { _mm_loadu_si128(input.as_ptr().add(input_index).cast()) };
-        let (out0, out1) = encode_chunk_16(v, hex_128, _mm_set1_epi8(0x0f));
-        // SAFETY: The guard above ensures `output_index + 32 <= output.len()`.
-        unsafe {
-            let out_ptr = output.as_mut_ptr().cast::<u8>().add(output_index);
-            _mm_storeu_si128(out_ptr.cast(), out0);
-            _mm_storeu_si128(out_ptr.add(16).cast(), out1);
-        }
-        input_index += 16;
-        output_index += 32;
+    let done = blocks * 32;
+    if n - done > 16 {
+        sixteen(done);
     }
-    (input_index, output_index)
+    sixteen(n - 16);
+    (n, n * 2)
 }
 
 #[inline]
@@ -349,17 +373,13 @@ fn decode_nibbles_128<const UPPERCASE: bool, const STRICT_CASE: bool>(v: __m128i
         let key = _mm_max_epu8(v, _mm_set1_epi8(b'9' as i8));
         return _mm_add_epi8(v, _mm_shuffle_epi8(offset, key));
     }
-    let upper = if !STRICT_CASE || UPPERCASE { 10 } else { 64 };
-    let lower = if !STRICT_CASE || !UPPERCASE { 10 } else { 64 };
-    // Adding 15 puts '0' at 0x3f, '1'..'9' at 0x40..0x48, and each letter range
-    // at the start of its own high-nibble row. Every invalid sum is above 15.
-    let high = _mm_setr_epi8(
-        64, 64, 64, -128, 1, upper, 64, lower, 64, 64, 64, 64, 64, 64, 64, 64,
+    // Compute the lookup key before folding. This keeps control bytes distinct from digits.
+    let key = _mm_max_epu8(_mm_add_epi8(v, _mm_set1_epi8(-40)), _mm_set1_epi8(16));
+    let folded = _mm_or_si128(v, _mm_set1_epi8(32));
+    let lut = _mm_setr_epi8(
+        -48, -48, -59, -60, -61, -13, -63, -64, -49, -87, -87, -87, -87, -87, -87, -56,
     );
-    let low = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 64, 64, 64, 64, 64, -128);
-    let biased = _mm_add_epi8(v, _mm_set1_epi8(15));
-    let row = _mm_and_si128(_mm_srli_epi16::<4>(biased), _mm_set1_epi8(15));
-    _mm_add_epi8(_mm_shuffle_epi8(high, row), _mm_shuffle_epi8(low, biased))
+    _mm_add_epi8(folded, _mm_shuffle_epi8(lut, key))
 }
 
 #[inline]
@@ -384,20 +404,21 @@ fn decode_chunk_32<const UPPERCASE: bool, const STRICT_CASE: bool>(
 
 /// # Safety
 ///
-/// Caller must ensure `in_ptr` is valid for `chunks * 32` reads, `out_ptr` is valid for
-/// `chunks * 16` writes, and SSSE3 is enabled. `out_ptr` must either not overlap `in_ptr` or equal
-/// `in_ptr` (each iteration loads 32 input bytes before writing 16 output bytes, so `out_ptr` never
-/// overtakes unread input).
+/// The caller provides SSSE3, 2*pairs readable bytes
+/// and pairs writable bytes. The buffers may share a start or be disjoint.
 #[cfg(not(target_feature = "avx2"))]
 #[inline]
 #[target_feature(enable = "ssse3")]
 unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
     mut in_ptr: *const u8,
     mut out_ptr: *mut u8,
-    chunks: usize,
+    pairs: usize,
 ) -> usize {
+    let src = in_ptr;
+    let dst = out_ptr;
+    let chunks = pairs / 16;
     let mut done = 0;
-    while done < chunks {
+    while done < chunks.min(1) {
         // SAFETY: `done < chunks` guarantees 32 readable bytes at `in_ptr`.
         let (in0, in1) = unsafe {
             (
@@ -406,7 +427,7 @@ unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
             )
         };
         let Some(packed) = decode_chunk_32::<UPPERCASE, STRICT_CASE>(in0, in1) else {
-            break;
+            return done * 16;
         };
         // SAFETY: `done < chunks` guarantees 16 writable bytes at `out_ptr`, in-place writes lag
         // behind `in_ptr`, and advancing `in_ptr`/`out_ptr` by 32 and 16 bytes stays within both
@@ -418,7 +439,87 @@ unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
         }
         done += 1;
     }
-    done
+    while chunks - done >= 4 {
+        let lanes: [(__m128i, __m128i); 4] = core::array::from_fn(|i| {
+            // SAFETY: Each pair of vectors is within the checked batch.
+            let (a, b) = unsafe {
+                (
+                    _mm_loadu_si128(in_ptr.add(i * 32).cast()),
+                    _mm_loadu_si128(in_ptr.add(i * 32 + 16).cast()),
+                )
+            };
+            (
+                decode_nibbles_128::<UPPERCASE, STRICT_CASE>(a),
+                decode_nibbles_128::<UPPERCASE, STRICT_CASE>(b),
+            )
+        });
+        let bits = lanes
+            .iter()
+            .map(|&(a, b)| _mm_or_si128(a, b))
+            .reduce(|a, b| _mm_or_si128(a, b))
+            .unwrap();
+        if _mm_movemask_epi8(_mm_adds_epu8(bits, _mm_set1_epi8(112))) != 0 {
+            break;
+        }
+        for (i, (a, b)) in lanes.into_iter().enumerate() {
+            let mul = _mm_set1_epi16(0x0110);
+            let data = _mm_packus_epi16(_mm_maddubs_epi16(a, mul), _mm_maddubs_epi16(b, mul));
+            // SAFETY: Each pair produces 16 bytes, with all input already loaded.
+            unsafe { _mm_storeu_si128(out_ptr.add(i * 16).cast(), data) };
+        }
+        // SAFETY: Pointers advance only by complete batches.
+        unsafe {
+            in_ptr = in_ptr.add(32 * 4);
+            out_ptr = out_ptr.add(16 * 4);
+        }
+        done += 4;
+    }
+    while done < chunks {
+        // SAFETY: `done < chunks` guarantees 32 readable bytes at `in_ptr`.
+        let (in0, in1) = unsafe {
+            (
+                _mm_loadu_si128(in_ptr.cast()),
+                _mm_loadu_si128(in_ptr.add(16).cast()),
+            )
+        };
+        let Some(packed) = decode_chunk_32::<UPPERCASE, STRICT_CASE>(in0, in1) else {
+            return done * 16;
+        };
+        // SAFETY: `done < chunks` guarantees 16 writable bytes at `out_ptr`, in-place writes lag
+        // behind `in_ptr`, and advancing `in_ptr`/`out_ptr` by 32 and 16 bytes stays within both
+        // buffers.
+        unsafe {
+            _mm_storeu_si128(out_ptr.cast(), packed);
+            in_ptr = in_ptr.add(32);
+            out_ptr = out_ptr.add(16);
+        }
+        done += 1;
+    }
+    let window = |first: usize, last: usize| {
+        // SAFETY: Each index starts an eight-pair window. Both input windows
+        // are loaded and validated before either overlapping output store.
+        let (a, b) = unsafe {
+            (
+                _mm_loadu_si128(src.add(2 * first).cast()),
+                _mm_loadu_si128(src.add(2 * last).cast()),
+            )
+        };
+        let Some(value) = decode_chunk_32::<UPPERCASE, STRICT_CASE>(a, b) else {
+            return false;
+        };
+        // SAFETY: Both eight-byte stores fit. Overlapping bytes agree.
+        unsafe {
+            x86_arch::_mm_storel_epi64(dst.add(first).cast(), value);
+            x86_arch::_mm_storel_epi64(dst.add(last).cast(), x86_arch::_mm_srli_si128::<8>(value));
+        }
+        true
+    };
+    // At least eight pairs fit. In-place writes stop at done*16, and
+    // 2*(pairs-8) is at least done*16 whenever any output has been stored.
+    if pairs % 16 >= 1 && window((done * 16).min(pairs - 8), pairs - 8) {
+        return pairs;
+    }
+    done * 16
 }
 
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -439,20 +540,16 @@ fn decode_nibbles_256<const UPPERCASE: bool, const STRICT_CASE: bool>(v: __m256i
             _mm256_shuffle_epi8(_mm256_set_m128i(offset, offset), key),
         );
     }
-    let upper = if !STRICT_CASE || UPPERCASE { 10 } else { 64 };
-    let lower = if !STRICT_CASE || !UPPERCASE { 10 } else { 64 };
-    // Adding 15 puts '0' at 0x3f, '1'..'9' at 0x40..0x48, and each letter range
-    // at the start of its own high-nibble row. Every invalid sum is above 15.
-    let high = _mm_setr_epi8(
-        64, 64, 64, -128, 1, upper, 64, lower, 64, 64, 64, 64, 64, 64, 64, 64,
+    // Compute the lookup key before folding. This keeps control bytes distinct from digits.
+    let key = _mm256_max_epu8(
+        _mm256_add_epi8(v, _mm256_set1_epi8(-40)),
+        _mm256_set1_epi8(16),
     );
-    let low = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 64, 64, 64, 64, 64, 64, -128);
-    let biased = _mm256_add_epi8(v, _mm256_set1_epi8(15));
-    let row = _mm256_and_si256(_mm256_srli_epi16::<4>(biased), _mm256_set1_epi8(15));
-    _mm256_add_epi8(
-        _mm256_shuffle_epi8(_mm256_set_m128i(high, high), row),
-        _mm256_shuffle_epi8(_mm256_set_m128i(low, low), biased),
-    )
+    let folded = _mm256_or_si256(v, _mm256_set1_epi8(32));
+    let lut = _mm_setr_epi8(
+        -48, -48, -59, -60, -61, -13, -63, -64, -49, -87, -87, -87, -87, -87, -87, -56,
+    );
+    _mm256_add_epi8(folded, _mm256_shuffle_epi8(_mm256_set_m128i(lut, lut), key))
 }
 
 #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -485,14 +582,129 @@ fn decode_chunk_64<const UPPERCASE: bool, const STRICT_CASE: bool>(
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_avx2<const UPPERCASE: bool, const STRICT_CASE: bool>(
+    in_ptr: *const u8,
+    out_ptr: *mut u8,
+    chunks_32: usize,
+) -> usize {
+    if !STRICT_CASE && chunks_32 >= 8 {
+        let gfni = cfg!(target_feature = "gfni");
+        #[cfg(all(feature = "std", not(target_feature = "gfni")))]
+        let gfni = gfni || std::arch::is_x86_feature_detected!("gfni");
+        if gfni {
+            // SAFETY: Both features are enabled and the buffer requirements are identical.
+            return unsafe {
+                decode_selected::<UPPERCASE, STRICT_CASE, true, 3>(in_ptr, out_ptr, chunks_32)
+            };
+        }
+    }
+    // SAFETY: The fallback requires only AVX2 and the same buffers.
+    unsafe { decode_selected::<UPPERCASE, STRICT_CASE, false, 5>(in_ptr, out_ptr, chunks_32) }
+}
+
+/// # Safety
+/// Same as decode_avx2. WIDTH must be in 1..=8. USE_GFNI requires GFNI and mixed case.
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_selected<
+    const UPPERCASE: bool,
+    const STRICT_CASE: bool,
+    const USE_GFNI: bool,
+    const WIDTH: usize,
+>(
     mut in_ptr: *const u8,
     mut out_ptr: *mut u8,
     chunks_32: usize,
 ) -> usize {
+    let classify = |v: __m256i| {
+        if USE_GFNI {
+            let biased = x86_arch::_mm256_xor_si256(v, _mm256_set1_epi8(-4));
+            let matrix = x86_arch::_mm256_set1_epi64x(0x1a2f488800000000_u64 as i64);
+            let key: __m256i;
+            // SAFETY: The caller checked GFNI. Only vector registers are accessed.
+            unsafe {
+                core::arch::asm!(
+                    "vgf2p8affineinvqb {key}, {input}, {matrix}, 0",
+                    key = lateout(ymm_reg) key,
+                    input = in(ymm_reg) biased,
+                    matrix = in(ymm_reg) matrix,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            let t = _mm_setr_epi8(
+                -87, -48, -48, -87, -48, -87, -55, -48, 10, -55, -55, 4, 39, 15, -87, -48,
+            );
+            _mm256_add_epi8(v, _mm256_shuffle_epi8(_mm256_set_m128i(t, t), key))
+        } else {
+            decode_nibbles_256::<UPPERCASE, STRICT_CASE>(v)
+        }
+    };
     let chunks_64 = chunks_32 / 2;
     let mut done_32 = 0;
 
-    for _ in 0..chunks_64 {
+    for _ in 0..chunks_64.min(1) {
+        // SAFETY: `done_32 + 2 <= chunks_32` guarantees 64 readable bytes at `in_ptr`.
+        let (in0, in1) = unsafe {
+            (
+                _mm256_loadu_si256(in_ptr.cast()),
+                _mm256_loadu_si256(in_ptr.add(32).cast()),
+            )
+        };
+        let Some(packed) = decode_chunk_64::<UPPERCASE, STRICT_CASE>(in0, in1) else {
+            return done_32;
+        };
+        // SAFETY: `done_32 + 2 <= chunks_32` guarantees 32 writable bytes at `out_ptr`, in-place
+        // writes lag behind `in_ptr`, and advancing `in_ptr`/`out_ptr` by 64 and 32 bytes stays
+        // within both buffers.
+        unsafe {
+            _mm256_storeu_si256(out_ptr.cast(), packed);
+            in_ptr = in_ptr.add(64);
+            out_ptr = out_ptr.add(32);
+        }
+        done_32 += 2;
+    }
+
+    while chunks_64 - done_32 / 2 >= WIDTH {
+        let nibs: [(__m256i, __m256i); WIDTH] = core::array::from_fn(|i| {
+            // SAFETY: The complete batch is readable, and all input is
+            // loaded before any store, including for in-place calls.
+            let (left, right) = unsafe {
+                (
+                    _mm256_loadu_si256(in_ptr.add(i * 64).cast()),
+                    _mm256_loadu_si256(in_ptr.add(i * 64 + 32).cast()),
+                )
+            };
+            (classify(left), classify(right))
+        });
+        let bits = nibs
+            .iter()
+            .map(|&(a, b)| _mm256_or_si256(a, b))
+            .reduce(|a, b| _mm256_or_si256(a, b))
+            .unwrap();
+        if _mm256_testz_si256(bits, _mm256_set1_epi8(-16)) == 0 {
+            break;
+        }
+        for (i, (left, right)) in nibs.into_iter().enumerate() {
+            let mul = _mm256_set1_epi16(0x0110);
+            let first = _mm256_maddubs_epi16(left, mul);
+            let last = _mm256_maddubs_epi16(right, mul);
+            let packed = _mm256_packus_epi16(first, last);
+            // SAFETY: Each 64-byte chunk has space for 32 output bytes.
+            unsafe {
+                _mm256_storeu_si256(
+                    out_ptr.add(i * 32).cast(),
+                    _mm256_permute4x64_epi64::<0xD8>(packed),
+                )
+            };
+        }
+        // SAFETY: These advances stay inside the two buffers.
+        unsafe {
+            in_ptr = in_ptr.add(64 * WIDTH);
+            out_ptr = out_ptr.add(32 * WIDTH);
+        }
+        done_32 += WIDTH * 2;
+    }
+    for _ in done_32 / 2..chunks_64 {
         // SAFETY: `done_32 + 2 <= chunks_32` guarantees 64 readable bytes at `in_ptr`.
         let (in0, in1) = unsafe {
             (
@@ -515,20 +727,116 @@ unsafe fn decode_avx2<const UPPERCASE: bool, const STRICT_CASE: bool>(
     }
 
     if done_32 < chunks_32 {
-        // SAFETY: `done_32 < chunks_32` guarantees 32 readable bytes at `in_ptr`.
-        let (in0, in1) = unsafe {
-            (
-                _mm_loadu_si128(in_ptr.cast()),
-                _mm_loadu_si128(in_ptr.add(16).cast()),
-            )
-        };
-        if let Some(packed) = decode_chunk_32::<UPPERCASE, STRICT_CASE>(in0, in1) {
-            // SAFETY: `done_32 < chunks_32` guarantees 16 writable bytes at `out_ptr`, and this
-            // chunk's input was already loaded so in-place writes do not overwrite unread input.
+        // SAFETY: One 32-byte input block remains, including for in-place calls.
+        let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
+        let n = decode_nibbles_256::<UPPERCASE, STRICT_CASE>(v);
+        if _mm256_testz_si256(n, _mm256_set1_epi8(-16)) != 0 {
+            let pairs = _mm256_maddubs_epi16(n, _mm256_set1_epi16(0x0110));
+            let packed = _mm_packus_epi16(
+                x86_arch::_mm256_castsi256_si128(pairs),
+                x86_arch::_mm256_extracti128_si256::<1>(pairs),
+            );
+            // SAFETY: The input was loaded and the last 16 output bytes fit.
             unsafe { _mm_storeu_si128(out_ptr.cast(), packed) };
             done_32 += 1;
         }
     }
-
     done_32
+}
+
+/// # Safety
+/// Requires AVX2, at least eight pairs, 2 * pairs readable bytes and pairs writable bytes. Buffers
+/// may be disjoint or share their starting address.
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_windows<const UPPERCASE: bool, const STRICT_CASE: bool>(
+    src: *const u8,
+    dst: *mut u8,
+    pairs: usize,
+) -> usize {
+    let window = |first: usize, last: usize| {
+        // SAFETY: Each index starts an eight-pair window. Both input windows
+        // are loaded and validated before either overlapping output store.
+        let (a, b) = unsafe {
+            (
+                _mm_loadu_si128(src.add(2 * first).cast()),
+                _mm_loadu_si128(src.add(2 * last).cast()),
+            )
+        };
+        let Some(value) = decode_chunk_32::<UPPERCASE, STRICT_CASE>(a, b) else {
+            return false;
+        };
+        // SAFETY: Both eight-byte stores fit. Overlapping bytes agree.
+        unsafe {
+            x86_arch::_mm_storel_epi64(dst.add(first).cast(), value);
+            x86_arch::_mm_storel_epi64(dst.add(last).cast(), x86_arch::_mm_srli_si128::<8>(value));
+        }
+        true
+    };
+    if pairs < 16 {
+        return if window(0, pairs - 8) { pairs } else { 0 };
+    }
+    if pairs < 32 {
+        let first = 0;
+        let last = pairs - 16;
+        // SAFETY: Both 16-pair windows lie in the remaining 16..31 pairs.
+        // Read all input before writing, including for the in-place path.
+        let (lo, hi) = unsafe {
+            (
+                _mm256_loadu_si256(src.add(first * 2).cast()),
+                _mm256_loadu_si256(src.add(last * 2).cast()),
+            )
+        };
+        let Some(value) = decode_chunk_64::<UPPERCASE, STRICT_CASE>(lo, hi) else {
+            return first;
+        };
+        // SAFETY: Each 16-byte output fits. The overlap contains identical pairs.
+        unsafe {
+            _mm_storeu_si128(
+                dst.add(first).cast(),
+                x86_arch::_mm256_castsi256_si128(value),
+            );
+            _mm_storeu_si128(
+                dst.add(last).cast(),
+                x86_arch::_mm256_extracti128_si256::<1>(value),
+            );
+        }
+        return pairs;
+    }
+    if pairs < 64 {
+        let last = pairs - 32;
+        let load = |index: usize| {
+            // SAFETY: The caller provides 32 complete pairs from this position.
+            let (a, b) = unsafe {
+                (
+                    _mm256_loadu_si256(src.add(2 * index).cast()),
+                    _mm256_loadu_si256(src.add(2 * index + 32).cast()),
+                )
+            };
+            decode_chunk_64::<UPPERCASE, STRICT_CASE>(a, b)
+        };
+        let Some(left) = load(0) else {
+            return 0;
+        };
+        let Some(right) = load(last) else {
+            return 0;
+        };
+        // SAFETY: Both 32-byte stores are within the output, agree where
+        // they overlap and execute after all loads in the in-place case.
+        unsafe {
+            _mm256_storeu_si256(dst.cast(), left);
+            _mm256_storeu_si256(dst.add(last).cast(), right);
+        }
+        return pairs;
+    }
+    let chunks = pairs / 16;
+    // SAFETY: All complete blocks fit in both buffers.
+    let done = unsafe { decode_avx2::<UPPERCASE, STRICT_CASE>(src, dst, chunks) };
+    // After complete blocks, at most 15 pairs remain. The final eight-pair
+    // window starts at input byte 2*(pairs-8), at or beyond all prior stores.
+    if done == chunks && pairs % 16 >= 2 && window((done * 16).min(pairs - 8), pairs - 8) {
+        return pairs;
+    }
+    done * 16
 }

@@ -195,6 +195,27 @@ pub fn encode<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
         return encode_quantum::<URL_SAFE_ALPHABET>(input, output);
     }
     let (input_index, output_index) = arch::encode::<URL_SAFE_ALPHABET>(input, output);
+    let remaining = input.len() - input_index;
+    if PADDED && remaining <= 2 {
+        if remaining == 0 {
+            return output_index;
+        }
+        let alphabet = if URL_SAFE_ALPHABET {
+            URL_SAFE
+        } else {
+            STANDARD
+        };
+        // Align the final one or two bytes and zero the unused bits.
+        let word = u16::from_be_bytes(
+            *input
+                .last_chunk::<2>()
+                .expect("input has at least four bytes"),
+        ) << ((2 - remaining) * 8);
+        let [a, b, c, _] = encode_quantum_3(alphabet, u32::from(word) << 8);
+        let values = [a, b, if remaining == 2 { c } else { b'=' }, b'='];
+        backend::write_bytes(&mut output[output_index..], values);
+        return output_index + 4;
+    }
     encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, input_index, output_index)
 }
 
