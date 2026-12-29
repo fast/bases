@@ -113,8 +113,11 @@ pub fn check<C: Codec>(reference: &Encoding) {
     }
 }
 
+#[track_caller]
 fn assert_guard_bytes(bytes: &[u8]) {
-    assert!(bytes.iter().all(|&b| b == 0xa5));
+    if let Some((index, &byte)) = bytes.iter().enumerate().find(|&(_, &b)| b != 0xa5) {
+        panic!("guard byte at offset {index} corrupted: expected 0xa5, got {byte:#04x}");
+    }
 }
 
 pub fn uninitialized<C: Codec>(reference: &Encoding) {
