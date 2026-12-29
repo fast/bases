@@ -12,82 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Serde adapters for encoded byte fields.
+//!
+//! Use [`Array`] or [`OptionalArray`] for fixed-size arrays. With `alloc`, use a
+//! profile directly for `Vec<u8>` or `OptionalVec` for `Option<Vec<u8>>`.
+//!
+//! Optional fields preserve Serde's `Some` and `None` representations. In JSON,
+//! `null` means `None`, while an empty string represents a present, empty value.
+//! Add `#[serde(default)]` to accept missing fields and
+//! `#[serde(skip_serializing_if = "Option::is_none")]` to omit absent values.
+//!
+//! When using `use bases::*;`, import Serde traits from `::serde` to distinguish
+//! the external crate from this module.
+
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use core::fmt;
 use core::marker::PhantomData;
 
 use serde_core::Deserialize;
 use serde_core::Deserializer;
 use serde_core::Serialize;
 use serde_core::Serializer;
-use serde_core::de::Error;
-use serde_core::de::Visitor;
 
 use crate::Codec;
-use crate::codec;
-
-pub fn serialize<C, T, S>(bytes: &T, serializer: S) -> Result<S::Ok, S::Error>
-where
-    C: Codec,
-    T: ?Sized + AsRef<[u8]>,
-    S: Serializer,
-{
-    serializer.collect_str(&C::display(bytes.as_ref()))
-}
-
-pub fn deserialize_array<'de, C, D, const N: usize>(deserializer: D) -> Result<[u8; N], D::Error>
-where
-    C: Codec,
-    D: Deserializer<'de>,
-{
-    struct ArrayVisitor<C, const N: usize>(PhantomData<C>);
-
-    impl<C: Codec, const N: usize> Visitor<'_> for ArrayVisitor<C, N> {
-        type Value = [u8; N];
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "a {} encoded string", C::name())
-        }
-
-        fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-            codec::decode_array::<C, N>(value.as_bytes()).map_err(E::custom)
-        }
-
-        fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-            codec::decode_array::<C, N>(value).map_err(E::custom)
-        }
-    }
-
-    deserializer.deserialize_str(ArrayVisitor::<C, N>(PhantomData))
-}
-
-#[cfg(feature = "alloc")]
-pub fn deserialize<'de, C, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
-where
-    C: Codec,
-    D: Deserializer<'de>,
-{
-    struct VecVisitor<C>(PhantomData<C>);
-
-    impl<C: Codec> Visitor<'_> for VecVisitor<C> {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "a {} encoded string", C::name())
-        }
-
-        fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
-            codec::decode::<C>(value.as_bytes()).map_err(E::custom)
-        }
-
-        fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
-            codec::decode::<C>(value).map_err(E::custom)
-        }
-    }
-
-    deserializer.deserialize_str(VecVisitor::<C>(PhantomData))
-}
 
 /// A Serde adapter for `[u8; N]` fields encoded with profile `C`.
 ///
@@ -101,7 +48,7 @@ where
 ///
 /// ```
 /// use bases::Base16Lower;
-/// use bases::serde_adapters::Array;
+/// use bases::serde::Array;
 /// use serde::Deserialize;
 /// use serde::Serialize;
 ///
@@ -157,7 +104,7 @@ impl<C: Codec> Array<C> {
 ///
 /// ```
 /// use bases::Base16Lower;
-/// use bases::serde_adapters::OptionalArray;
+/// use bases::serde::OptionalArray;
 /// use serde::Deserialize;
 /// use serde::Serialize;
 ///
@@ -214,13 +161,13 @@ impl<C: Codec> OptionalArray<C> {
 /// A Serde adapter for `Option<Vec<u8>>` fields encoded with profile `C`.
 ///
 /// Present values follow the profile's encoding rules. Absent values use
-/// Serde's `None` representation; an empty encoded string decodes to `Some(Vec::new())`.
+/// Serde's `None` representation. An empty string decodes to `Some(Vec::new())`.
 ///
 /// # Examples
 ///
 /// ```
 /// use bases::Base64;
-/// use bases::serde_adapters::OptionalVec;
+/// use bases::serde::OptionalVec;
 /// use serde::Deserialize;
 /// use serde::Serialize;
 ///
@@ -316,6 +263,85 @@ where
     Ok(value.map(|encoded| encoded.0))
 }
 
+pub(crate) mod profile {
+    #[cfg(feature = "alloc")]
+    use alloc::vec::Vec;
+    use core::fmt;
+    use core::marker::PhantomData;
+
+    use serde_core::Deserializer;
+    use serde_core::Serializer;
+    use serde_core::de::Error;
+    use serde_core::de::Visitor;
+
+    use crate::Codec;
+    use crate::codec;
+
+    pub fn serialize<C, T, S>(bytes: &T, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        C: Codec,
+        T: ?Sized + AsRef<[u8]>,
+        S: Serializer,
+    {
+        serializer.collect_str(&C::display(bytes.as_ref()))
+    }
+
+    pub fn deserialize_array<'de, C, D, const N: usize>(
+        deserializer: D,
+    ) -> Result<[u8; N], D::Error>
+    where
+        C: Codec,
+        D: Deserializer<'de>,
+    {
+        struct ArrayVisitor<C, const N: usize>(PhantomData<C>);
+
+        impl<C: Codec, const N: usize> Visitor<'_> for ArrayVisitor<C, N> {
+            type Value = [u8; N];
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a {} encoded string", C::name())
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                codec::decode_array::<C, N>(value.as_bytes()).map_err(E::custom)
+            }
+
+            fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                codec::decode_array::<C, N>(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(ArrayVisitor::<C, N>(PhantomData))
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn deserialize<'de, C, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        C: Codec,
+        D: Deserializer<'de>,
+    {
+        struct VecVisitor<C>(PhantomData<C>);
+
+        impl<C: Codec> Visitor<'_> for VecVisitor<C> {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(formatter, "a {} encoded string", C::name())
+            }
+
+            fn visit_str<E: Error>(self, value: &str) -> Result<Self::Value, E> {
+                codec::decode::<C>(value.as_bytes()).map_err(E::custom)
+            }
+
+            fn visit_bytes<E: Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                codec::decode::<C>(value).map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(VecVisitor::<C>(PhantomData))
+    }
+}
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use alloc::vec;
@@ -403,8 +429,8 @@ mod adapter_tests {
     use serde::Serialize;
 
     use crate::Base64;
-    use crate::serde_adapters::Array;
-    use crate::serde_adapters::OptionalArray;
+    use crate::serde::Array;
+    use crate::serde::OptionalArray;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Record {
