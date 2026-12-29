@@ -13,16 +13,17 @@
 // limitations under the License.
 
 use bases::Base16Lower;
+use bases::Base64;
 use bases::base16;
 use bases::policy;
-use bases::serde::Array;
+use bases::serde_adapters::Array;
+use bases::serde_adapters::OptionalArray;
+use bases::serde_adapters::OptionalVec;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_test::Token;
 use serde_test::assert_de_tokens;
 use serde_test::assert_tokens;
-
-type DigestHex = Array<Base16Lower, 4>;
 
 type Base16UpperStrict = base16::Base16<policy::Upper, policy::Strict>;
 
@@ -34,7 +35,7 @@ struct Record {
     cursor: Vec<u8>,
     #[serde(with = "bases::Base32")]
     tag: Vec<u8>,
-    #[serde(with = "DigestHex")]
+    #[serde(with = "Array::<Base16Lower>")]
     digest: [u8; 4],
     #[serde(
         serialize_with = "Base16UpperStrict::serialize",
@@ -103,7 +104,7 @@ fn serde_rejects_malformed_wrong_length_and_wrong_type_inputs() {
 fn optional_vectors_preserve_absent_and_empty_values() {
     #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
     struct Record {
-        #[serde(default, with = "bases::serde::OptionalVec::<bases::Base64>")]
+        #[serde(default, with = "OptionalVec::<Base64>")]
         payload: Option<Vec<u8>>,
     }
 
@@ -132,9 +133,9 @@ fn optional_vectors_preserve_absent_and_empty_values() {
 fn optional_fields_require_default_to_accept_missing_values() {
     #[derive(Deserialize)]
     struct Record {
-        #[serde(with = "bases::serde::OptionalVec::<bases::Base64>")]
+        #[serde(with = "OptionalVec::<Base64>")]
         payload: Option<Vec<u8>>,
-        #[serde(with = "bases::serde::OptionalArray::<bases::Base16Lower, 4>")]
+        #[serde(with = "OptionalArray::<Base16Lower>")]
         digest: Option<[u8; 4]>,
     }
 
@@ -150,15 +151,11 @@ fn optional_fields_require_default_to_accept_missing_values() {
 fn optional_adapters_preserve_serde_option_tokens() {
     #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
     #[serde(transparent)]
-    struct MaybePayload(
-        #[serde(with = "bases::serde::OptionalVec::<bases::Base64>")] Option<Vec<u8>>,
-    );
+    struct MaybePayload(#[serde(with = "OptionalVec::<Base64>")] Option<Vec<u8>>);
 
     #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
     #[serde(transparent)]
-    struct MaybeDigest(
-        #[serde(with = "bases::serde::OptionalArray::<bases::Base16Lower, 1>")] Option<[u8; 1]>,
-    );
+    struct MaybeDigest(#[serde(with = "OptionalArray::<Base16Lower>")] Option<[u8; 1]>);
 
     let payload = MaybePayload(Some(b"f".to_vec()));
     assert_tokens(&payload, &[Token::Some, Token::Str("Zg==")]);

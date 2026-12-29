@@ -56,7 +56,7 @@ For example, use `base64::Base64<base64::Standard, policy::UnpaddedOptional>` fo
 - **Owned output (`alloc`):** `encode` and `decode` return `String` and `Vec<u8>`; `encode_append` and transactional `decode_append` extend existing buffers.
 - **Streaming (`no_std` / `std`):** `Encoder<C>` and `Decoder<C>` process arbitrarily chunked input while retaining at most one partial quantum. The `std` feature adds `io::EncoderWriter` and `io::DecoderReader` for `std::io::Write` and `std::io::Read`.
 - **Formatting (`no_std`):** `display` (`EncodedDisplay`) and `HexDisplay` (`{:x}` and `{:X}` only) write encoded text through `core::fmt` without an intermediate string.
-- **Serde (`serde`):** `serialize` and `deserialize_array` integrate with `#[serde(with = "...")]`; `deserialize` returns a byte vector when `alloc` is also enabled.
+- **Serde (`serde`):** Use `serde_adapters::Array` for `[u8; N]` and `serde_adapters::OptionalArray` for `Option<[u8; N]>`. Both infer `N` from the field. With `alloc`, use the profile directly for `Vec<u8>` or `serde_adapters::OptionalVec` for `Option<Vec<u8>>`.
 
 | Feature   | Effect                                                                                             |
 | --------- | -------------------------------------------------------------------------------------------------- |

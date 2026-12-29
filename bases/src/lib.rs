@@ -82,8 +82,8 @@
 //! - **Formatting (`no_std`)**: [`EncodedDisplay`] (via `display`) and [`HexDisplay`] (`LowerHex`
 //!   `{:x}` and `UpperHex` `{:X}` only) write encoded text directly through `core::fmt` without
 //!   allocating.
-//! - **Serde (`serde`)**: `serialize`, `deserialize_array`, and (`alloc`) `deserialize` integrate
-//!   with `#[serde(with = "...")]`.
+//! - **Serde (`serde`)**: use `#[serde(with = "...")]` with a profile for `Vec<u8>` or with
+//!   `serde_adapters` for fixed-size arrays and optional byte fields.
 //!
 //! # Feature flags
 //!
@@ -122,13 +122,31 @@ pub mod base64;
 pub mod io;
 pub mod policy;
 
+#[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+pub mod serde_adapters {
+    //! Serde adapters for encoded byte fields.
+    //!
+    //! Use [`Array`] or [`OptionalArray`] for fixed-size arrays. With `alloc`, use a
+    //! profile directly for `Vec<u8>` or `OptionalVec` for `Option<Vec<u8>>`.
+    //!
+    //! Optional fields preserve Serde's `Some` and `None` representations. In JSON,
+    //! `null` means `None`, while an empty string represents a present, empty value.
+    //! Add `#[serde(default)]` to accept missing fields and
+    //! `#[serde(skip_serializing_if = "Option::is_none")]` to omit absent values.
+
+    pub use crate::serde::Array;
+    pub use crate::serde::OptionalArray;
+    #[cfg(feature = "alloc")]
+    pub use crate::serde::OptionalVec;
+}
+
 pub(crate) mod backend;
 mod codec;
 mod display;
 mod error;
 #[cfg(feature = "serde")]
-#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
-pub mod serde;
+mod serde;
 mod stream;
 
 pub use self::codec::Codec;
