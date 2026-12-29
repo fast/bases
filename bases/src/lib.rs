@@ -89,8 +89,8 @@
 //! - **Formatting (`no_std`)**: [`EncodedDisplay`] (via `display`) and [`HexDisplay`] (`LowerHex`
 //!   `{:x}` and `UpperHex` `{:X}` only) write encoded text directly through `core::fmt` without
 //!   allocating.
-//! - **Serde (`serde`)**: `serialize`, `deserialize_array`, and (`alloc`) `deserialize` integrate
-//!   with `#[serde(with = "...")]`.
+//! - **Serde (`serde`)**: use `#[serde(with = "...")]` with a profile for `Vec<u8>` or with
+//!   adapters in `bases::serde` for fixed-size arrays and optional byte fields.
 //!
 //! # Feature flags
 //!
@@ -128,13 +128,14 @@ pub mod base64;
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub mod io;
 pub mod policy;
+#[cfg(feature = "serde")]
+#[cfg_attr(docsrs, doc(cfg(feature = "serde")))]
+pub mod serde;
 
-pub(crate) mod backend;
+mod backend;
 mod codec;
 mod display;
 mod error;
-#[cfg(feature = "serde")]
-mod serde;
 mod stream;
 
 pub use self::codec::Codec;
