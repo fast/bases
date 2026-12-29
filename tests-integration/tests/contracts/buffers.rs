@@ -19,7 +19,6 @@ use bases::DecodeError;
 use bases::DecodeSliceError;
 use bases::EncodeError;
 use data_encoding::Encoding;
-use googletest::prelude::*;
 
 use crate::payload;
 
@@ -28,9 +27,9 @@ pub fn check<C: Codec>(reference: &Encoding) {
         let raw = payload(len);
         let expected = reference.encode(&raw);
         assert_eq!(C::encoded_len(len).unwrap(), expected.len());
-        assert_that!(C::encode(&raw), eq(&expected));
-        assert_that!(C::decode(&expected), ok(eq(&raw)));
-        assert_that!(format!("{:>20.3}", C::display(&raw)), eq(&expected));
+        assert_eq!(C::encode(&raw), expected);
+        assert_eq!(C::decode(&expected).as_deref(), Ok(raw.as_slice()));
+        assert_eq!(format!("{:>20.3}", C::display(&raw)), expected);
 
         // Both ends are guarded, including deliberately unaligned SIMD input/output.
         for offset in [0, 1, 7, 15, 31] {
@@ -45,15 +44,15 @@ pub fn check<C: Codec>(reference: &Encoding) {
                 .unwrap(),
                 expected.as_str(),
             );
-            assert_that!(&encoded[..offset], each(eq(&0xa5)));
-            assert_that!(&encoded[offset + expected.len()..], each(eq(&0xa5)));
+            assert_guard_bytes(&encoded[..offset]);
+            assert_guard_bytes(&encoded[offset + expected.len()..]);
             encoded.fill(0xa5);
             assert_eq!(
                 C::encode_into(&source[offset..], &mut encoded[offset..]).unwrap(),
                 expected.as_str()
             );
-            assert_that!(&encoded[..offset], each(eq(&0xa5)));
-            assert_that!(&encoded[offset + expected.len()..], each(eq(&0xa5)));
+            assert_guard_bytes(&encoded[..offset]);
+            assert_guard_bytes(&encoded[offset + expected.len()..]);
             assert_eq!(
                 C::validate(&encoded[offset..offset + expected.len()]),
                 Ok(())
@@ -69,33 +68,33 @@ pub fn check<C: Codec>(reference: &Encoding) {
                     .unwrap(),
                     raw,
                 );
-                assert_that!(&decoded[..offset], each(eq(&0xa5)));
-                assert_that!(&decoded[offset + len..], each(eq(&0xa5)));
+                assert_guard_bytes(&decoded[..offset]);
+                assert_guard_bytes(&decoded[offset + len..]);
             }
             assert_eq!(
                 C::decode_in_place(&mut encoded[offset..offset + expected.len()]).unwrap(),
                 raw,
             );
-            assert_that!(&encoded[..offset], each(eq(&0xa5)));
-            assert_that!(&encoded[offset + expected.len()..], each(eq(&0xa5)));
+            assert_guard_bytes(&encoded[..offset]);
+            assert_guard_bytes(&encoded[offset + expected.len()..]);
         }
 
         if !raw.is_empty() {
             for capacity in [0, len - 1] {
-                assert_that!(
+                assert_eq!(
                     C::decode_into(&expected, &mut vec![0; capacity]),
-                    err(eq(&DecodeSliceError::OutputTooSmall {
+                    Err(DecodeSliceError::OutputTooSmall {
                         required: len,
                         available: capacity
-                    }))
+                    })
                 );
             }
-            assert_that!(
+            assert_eq!(
                 C::encode_into(&raw, &mut vec![0; expected.len() - 1]),
-                err(eq(&EncodeError::OutputTooSmall {
+                Err(EncodeError::OutputTooSmall {
                     required: expected.len(),
                     available: expected.len() - 1
-                }))
+                })
             );
         }
 
@@ -111,6 +110,13 @@ pub fn check<C: Codec>(reference: &Encoding) {
             assert_eq!(&decoded[..3], [0, 0xff, 0x80]);
             assert_eq!(&decoded[3..], raw);
         }
+    }
+}
+
+#[track_caller]
+fn assert_guard_bytes(bytes: &[u8]) {
+    if let Some((index, &byte)) = bytes.iter().enumerate().find(|&(_, &b)| b != 0xa5) {
+        panic!("guard byte at offset {index} corrupted: expected 0xa5, got {byte:#04x}");
     }
 }
 

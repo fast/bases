@@ -21,7 +21,6 @@ use bases::base32;
 use bases::base64;
 use bases::policy;
 use data_encoding::Encoding;
-use googletest::prelude::*;
 
 use crate::payload;
 use crate::streaming;
@@ -184,22 +183,22 @@ pub fn errors<C: Codec>(reference: &Encoding) {
 fn assert_error<C: Codec>(wire: &[u8], expected: DecodeError) {
     assert_eq!(C::validate(wire), Err(expected));
     let mut output = vec![0; C::max_decoded_len(wire.len())];
-    assert_that!(
+    assert_eq!(
         C::decode_into(wire, &mut output),
-        err(eq(&DecodeSliceError::Decode(expected)))
+        Err(DecodeSliceError::Decode(expected))
     );
     let mut uninitialized = vec![MaybeUninit::<u8>::uninit(); output.len()];
-    assert_that!(
+    assert_eq!(
         C::decode_into_uninit(wire, &mut uninitialized),
-        err(eq(&DecodeSliceError::Decode(expected)))
+        Err(DecodeSliceError::Decode(expected))
     );
-    assert_that!(C::decode(wire), err(eq(&expected)));
-    assert_that!(C::decode_in_place(&mut wire.to_vec()), err(eq(&expected)));
+    assert_eq!(C::decode(wire), Err(expected));
+    assert_eq!(C::decode_in_place(&mut wire.to_vec()), Err(expected));
 
     for reserve in [0, output.len() + 64] {
         let mut appended = vec![0, 0x80, 0xff];
         appended.reserve(reserve);
-        assert_that!(C::decode_append(wire, &mut appended), err(eq(expected)));
+        assert_eq!(C::decode_append(wire, &mut appended), Err(expected));
         assert_eq!(appended, [0, 0x80, 0xff]);
         assert_eq!(C::decode_append("", &mut appended), Ok(0));
     }
