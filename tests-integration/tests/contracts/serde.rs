@@ -14,7 +14,6 @@
 
 use bases::Codec;
 use data_encoding::Encoding;
-use googletest::prelude::*;
 use serde::de::value::BorrowedBytesDeserializer;
 use serde::de::value::BytesDeserializer;
 use serde::de::value::Error;
@@ -28,9 +27,9 @@ pub fn check<C: Codec>(reference: &Encoding) {
         let raw = payload(len);
         let expected = reference.encode(&raw);
         let json = C::serialize(&raw, Serializer).unwrap();
-        assert_that!(json, eq(&Value::String(expected.clone())));
-        assert_that!(C::deserialize(&json).unwrap(), eq(&raw));
-        assert_that!(C::deserialize(json).unwrap(), eq(&raw));
+        assert_eq!(json, Value::String(expected.clone()));
+        assert_eq!(C::deserialize(&json).unwrap(), raw);
+        assert_eq!(C::deserialize(json).unwrap(), raw);
         assert_eq!(
             C::deserialize(BorrowedBytesDeserializer::<Error>::new(expected.as_bytes())).unwrap(),
             raw
