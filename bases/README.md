@@ -8,7 +8,7 @@ Add `bases` to your application:
 
 ```toml
 [dependencies]
-bases = "0.1"
+bases = "0.2"
 ```
 
 The default configuration works in `no_std` without an allocator or dependencies. Encode into a caller-provided buffer, or decode into a fixed-size array when the decoded length is known:
