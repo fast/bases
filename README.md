@@ -33,7 +33,7 @@ assert_eq!(encoded, "aGVsbG8");
 
 ## Documentation
 
-Add `bases = "0.1"` to your dependencies. The [usage guide](bases/README.md) covers profiles, feature flags, streaming, and error handling.
+Add `bases = "0.2"` to your dependencies. The [usage guide](bases/README.md) covers profiles, feature flags, streaming, and error handling.
 
 | Task                          | Read                                      |
 | ----------------------------- | ----------------------------------------- |

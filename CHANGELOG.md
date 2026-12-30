@@ -2,7 +2,7 @@
 
 All significant changes to this project will be documented in this file.
 
-## Unreleased
+## v0.2.0 (2026-12-30)
 
 ### Breaking changes
 
@@ -15,6 +15,14 @@ All significant changes to this project will be documented in this file.
 * Add `validate` to all profiles and the `Codec` trait for validating encoded input without allocating or writing decoded bytes, preserving `DecodeError` precedence and byte offsets.
 * Add `policy::PaddedOptional` and `policy::UnpaddedOptional` for Base32 and Base64. Both accept complete padding or none when decoding and emit padded and unpadded output, respectively.
 * Add `encode_into_uninit` and `decode_into_uninit` to all profiles and the `Codec` trait. They write into caller-provided `MaybeUninit<u8>` storage and return the initialized prefix.
+
+### Improvements
+
+* Clarify profile selection and custom profile aliases in the crate usage guide.
+
+### Performance improvements
+
+* Optimize Base32 bulk scalar encoding and decoding quanta.
 
 ## v0.1.1 (2026-11-17)
 
