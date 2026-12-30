@@ -4,8 +4,13 @@ All significant changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Breaking changes
+
+* Remove implicit finalization on `Drop` from `io::EncoderWriter`. Call `finish()`, `try_finish()`, or opt into drop-time best-effort finalization with `auto_finish()`.
+
 ### Features
 
+* Add `io::EncoderWriter::try_finish` for resumable finalization without consuming the adapter, and `io::EncoderWriter::auto_finish` (`io::AutoFinishEncoderWriter`) for opt-in best-effort finalization on drop.
 * Add `bases::serde` adapters for fixed-size byte arrays and optional byte fields. `Array` and `OptionalArray` infer the length from the field type.
 * Add `validate` to all profiles and the `Codec` trait for validating encoded input without allocating or writing decoded bytes, preserving `DecodeError` precedence and byte offsets.
 * Add `policy::PaddedOptional` and `policy::UnpaddedOptional` for Base32 and Base64. Both accept complete padding or none when decoding and emit padded and unpadded output, respectively.
