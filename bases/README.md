@@ -125,6 +125,8 @@ assert_eq!(encoder.finish(&mut output).unwrap(), "");
 
 Successful updates consume the complete input chunk. Successful `finish()` consumes the stream and handles the final fragment. On failure, `FinishError::into_inner()` recovers the unchanged encoder or decoder for retrying with a larger output buffer. Callers that do not need recovery can use `?` to convert `FinishError` into the underlying `EncodeError`, `DecodeError`, or `DecodeSliceError`, discarding the stream.
 
+With the `std` feature, `io::EncoderWriter` does not perform I/O on drop: call `finish()` to complete the stream and recover the underlying writer, call `try_finish()` followed by `into_inner()` when finalization must be retried on partial writes or `WouldBlock`, or opt into best-effort drop finalization with `auto_finish()` (`io::AutoFinishEncoderWriter`).
+
 A decoding error can arrive after earlier output has been written. Treat a streamed destination as complete only after finalization or reading to EOF succeeds.
 
 ## Strictness and security

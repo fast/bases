@@ -18,6 +18,8 @@ use std::fmt;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::mem;
+use std::thread;
 
 use crate::Codec;
 use crate::DecodeSliceError;
@@ -30,9 +32,10 @@ const MAX_DECODED_QUANTUM: usize = 5;
 
 /// A [`Write`] adapter that encodes written bytes with profile `C`.
 ///
-/// Call [`finish`](Self::finish) to emit any buffered incomplete quantum and
-/// padding while surfacing I/O errors. Dropping the writer without calling
-/// `finish` performs a best-effort finalization and ignores errors.
+/// Dropping this adapter performs no I/O and discards pending input and buffered
+/// output. Call [`finish`](Self::finish) or [`try_finish`](Self::try_finish) to
+/// complete the stream, or opt into best-effort finalization on drop with
+/// [`auto_finish`](Self::auto_finish).
 ///
 /// # Examples
 ///
@@ -49,12 +52,11 @@ const MAX_DECODED_QUANTUM: usize = 5;
 /// ```
 pub struct EncoderWriter<C: Codec, W: Write> {
     encoder: Encoder<C>,
-    writer: Option<W>,
+    writer: W,
     output: [u8; BUF_LEN],
     output_pos: usize,
     output_len: usize,
-    finished: bool,
-    panicked: bool,
+    finishing: bool,
 }
 
 impl<C: Codec, W: Write + fmt::Debug> fmt::Debug for EncoderWriter<C, W> {
@@ -62,7 +64,7 @@ impl<C: Codec, W: Write + fmt::Debug> fmt::Debug for EncoderWriter<C, W> {
         formatter
             .debug_struct("EncoderWriter")
             .field("writer", &self.writer)
-            .field("finished", &self.finished)
+            .field("finishing", &self.finishing)
             .finish_non_exhaustive()
     }
 }
@@ -73,21 +75,18 @@ impl<C: Codec, W: Write> EncoderWriter<C, W> {
     pub fn new(writer: W) -> Self {
         Self {
             encoder: Encoder::new(),
-            writer: Some(writer),
+            writer,
             output: [0; BUF_LEN],
             output_pos: 0,
             output_len: 0,
-            finished: false,
-            panicked: false,
+            finishing: false,
         }
     }
 
     /// Borrows the underlying writer.
     #[must_use]
     pub fn get_ref(&self) -> &W {
-        self.writer
-            .as_ref()
-            .expect("encoder writer is present before consumption")
+        &self.writer
     }
 
     /// Mutably borrows the underlying writer.
@@ -95,77 +94,106 @@ impl<C: Codec, W: Write> EncoderWriter<C, W> {
     /// Writing directly to the inner writer may corrupt the encoded stream.
     #[must_use]
     pub fn get_mut(&mut self) -> &mut W {
-        self.writer
-            .as_mut()
-            .expect("encoder writer is present before consumption")
+        &mut self.writer
     }
 
-    /// Unwraps the writer without finishing pending input or flushing buffered
-    /// encoded output.
+    /// Returns the underlying writer without performing any I/O.
     ///
-    /// Prefer [`finish`](Self::finish) to emit any remaining symbols and
-    /// padding.
+    /// Discards pending input and buffered encoded output.
     #[must_use]
-    pub fn into_inner(mut self) -> W {
-        self.finished = true;
+    pub fn into_inner(self) -> W {
         self.writer
-            .take()
-            .expect("encoder writer is present before consumption")
     }
 
-    /// Encodes any remaining buffered input, writes all buffered output, and
-    /// returns the underlying writer.
+    /// Ends input and writes all remaining encoded bytes, including any padding.
+    ///
+    /// Once called, nonempty writes fail with [`io::ErrorKind::BrokenPipe`].
+    /// This never flushes the underlying writer. After success, repeated calls
+    /// succeed without performing I/O.
     ///
     /// # Errors
     ///
-    /// Returns any I/O error emitted by the underlying writer.
-    pub fn finish(mut self) -> io::Result<W> {
-        let result = self.finish_inner();
-        self.finished = true;
-        result?;
-        Ok(self
-            .writer
-            .take()
-            .expect("encoder writer is present before consumption"))
-    }
-
-    fn finish_inner(&mut self) -> io::Result<()> {
-        if self.finished {
-            return Ok(());
-        }
-
-        self.flush_encoded()?;
+    /// Returns the write error or [`io::ErrorKind::WriteZero`] if the writer
+    /// makes no progress. Retry to resume at the first unwritten byte.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io;
+    /// use std::io::Write;
+    ///
+    /// use bases::Base64;
+    ///
+    /// let mut output = [0; 4];
+    /// let mut empty = [];
+    /// let mut encoder = Base64::encoder_writer(&mut empty[..]);
+    /// encoder.write_all(b"f")?;
+    /// assert_eq!(
+    ///     encoder.try_finish().unwrap_err().kind(),
+    ///     io::ErrorKind::WriteZero
+    /// );
+    /// *encoder.get_mut() = &mut output;
+    /// encoder.try_finish()?;
+    /// assert!(encoder.into_inner().is_empty());
+    /// assert_eq!(&output, b"Zg==");
+    /// # Ok::<(), io::Error>(())
+    /// ```
+    pub fn try_finish(&mut self) -> io::Result<()> {
+        self.finishing = true;
         if self.encoder.finish_output_len() > 0 {
-            let encoded_len = self
-                .encoder
-                .clone()
-                .finish(&mut self.output)
+            // The input cap in write leaves room for one more quantum whenever
+            // there is pending input, even after a partial write.
+            let encoded_len = mem::take(&mut self.encoder)
+                .finish(&mut self.output[self.output_len..])
                 .expect("encoder scratch buffer must fit one final quantum")
                 .len();
-            self.output_pos = 0;
-            self.output_len = encoded_len;
-            self.encoder = Encoder::new();
-            self.flush_encoded()?;
+            self.output_len += encoded_len;
         }
+        self.flush_encoded()
+    }
 
-        self.finished = true;
-        Ok(())
+    /// Completes the stream and returns the underlying writer without flushing it.
+    ///
+    /// # Errors
+    ///
+    /// On error, drops both writers without further I/O. Use
+    /// [`try_finish`](Self::try_finish) to retry or [`into_inner`](Self::into_inner)
+    /// to recover the underlying writer.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.try_finish()?;
+        Ok(self.into_inner())
+    }
+
+    /// Opts into best-effort finalization on drop. See [`AutoFinishEncoderWriter`]
+    /// for when finalization is skipped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::io::Write;
+    ///
+    /// use bases::Base64;
+    ///
+    /// let mut output = Vec::new();
+    /// {
+    ///     let mut encoder = Base64::encoder_writer(&mut output).auto_finish();
+    ///     encoder.write_all(b"fo").unwrap();
+    /// }
+    /// assert_eq!(output, b"Zm8=");
+    /// ```
+    #[must_use]
+    pub fn auto_finish(self) -> AutoFinishEncoderWriter<C, W> {
+        AutoFinishEncoderWriter {
+            encoder: self,
+            panicked: false,
+            last_io_errored: false,
+        }
     }
 
     fn flush_encoded(&mut self) -> io::Result<()> {
         while self.output_pos < self.output_len {
-            let result = {
-                let writer = self
-                    .writer
-                    .as_mut()
-                    .expect("encoder writer is present before consumption");
-                self.panicked = true;
-                let res = writer.write(&self.output[self.output_pos..self.output_len]);
-                self.panicked = false;
-                res
-            };
-
-            match result {
+            let remaining = &self.output[self.output_pos..self.output_len];
+            match self.writer.write(remaining) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -192,6 +220,13 @@ impl<C: Codec, W: Write> Write for EncoderWriter<C, W> {
             return Ok(0);
         }
 
+        if self.finishing {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "cannot write input after finalization has started",
+            ));
+        }
+
         self.flush_encoded()?;
 
         let saved_encoder = self.encoder.clone();
@@ -209,18 +244,7 @@ impl<C: Codec, W: Write> Write for EncoderWriter<C, W> {
         }
 
         loop {
-            let result = {
-                let writer = self
-                    .writer
-                    .as_mut()
-                    .expect("encoder writer is present before consumption");
-                self.panicked = true;
-                let res = writer.write(&self.output[..encoded_len]);
-                self.panicked = false;
-                res
-            };
-
-            match result {
+            match self.writer.write(&self.output[..encoded_len]) {
                 Ok(0) => {
                     self.encoder = saved_encoder;
                     return Ok(0);
@@ -243,21 +267,75 @@ impl<C: Codec, W: Write> Write for EncoderWriter<C, W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_encoded()?;
-        let writer = self
-            .writer
-            .as_mut()
-            .expect("encoder writer is present before consumption");
-        self.panicked = true;
-        let res = writer.flush();
-        self.panicked = false;
-        res
+        self.writer.flush()
     }
 }
 
-impl<C: Codec, W: Write> Drop for EncoderWriter<C, W> {
+/// An [`EncoderWriter`] that attempts to finish the stream on drop.
+///
+/// Created by [`EncoderWriter::auto_finish`]. Drop ignores I/O errors and skips
+/// finalization if the underlying writer panicked or the thread is unwinding.
+/// It also skips finalization if the last nonempty write or flush failed,
+/// including a write that returned zero. Empty writes leave this status unchanged.
+pub struct AutoFinishEncoderWriter<C: Codec, W: Write> {
+    encoder: EncoderWriter<C, W>,
+    panicked: bool,
+    last_io_errored: bool,
+}
+
+impl<C: Codec, W: Write + fmt::Debug> fmt::Debug for AutoFinishEncoderWriter<C, W> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AutoFinishEncoderWriter")
+            .field("encoder", &self.encoder)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<C: Codec, W: Write> AutoFinishEncoderWriter<C, W> {
+    /// Borrows the underlying writer.
+    #[must_use]
+    pub fn get_ref(&self) -> &W {
+        self.encoder.get_ref()
+    }
+
+    /// Mutably borrows the underlying writer.
+    ///
+    /// Writing directly to the inner writer may corrupt the encoded stream.
+    #[must_use]
+    pub fn get_mut(&mut self) -> &mut W {
+        self.encoder.get_mut()
+    }
+}
+
+impl<C: Codec, W: Write> Write for AutoFinishEncoderWriter<C, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+
+        let was_panicked = self.panicked;
+        self.panicked = true;
+        let result = self.encoder.write(buf);
+        self.panicked = was_panicked;
+        self.last_io_errored = matches!(result, Err(_) | Ok(0));
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let was_panicked = self.panicked;
+        self.panicked = true;
+        let result = self.encoder.flush();
+        self.panicked = was_panicked;
+        self.last_io_errored = result.is_err();
+        result
+    }
+}
+
+impl<C: Codec, W: Write> Drop for AutoFinishEncoderWriter<C, W> {
     fn drop(&mut self) {
-        if !self.finished && !self.panicked {
-            let _ = self.finish_inner();
+        if !self.panicked && !self.last_io_errored && !thread::panicking() {
+            let _ = self.encoder.try_finish();
         }
     }
 }
