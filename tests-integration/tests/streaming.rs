@@ -51,6 +51,28 @@ fn small_output_errors_leave_stream_state_unchanged() {
 }
 
 #[test]
+fn aligned_updates_preserve_error_order_and_allow_retry() {
+    let mut decoder = Base64::decoder();
+    let mut output = [0; 6];
+    assert_eq!(decoder.update(b"Zm9v", &mut output).unwrap(), b"foo");
+    assert_eq!(
+        decoder.update(b"YmFyZg=A", &mut output[..5]),
+        Err(DecodeSliceError::OutputTooSmall {
+            required: 6,
+            available: 5,
+        })
+    );
+    assert_eq!(
+        decoder.update(b"YmFyZg=A", &mut output),
+        Err(DecodeSliceError::Decode(DecodeError::InvalidPadding {
+            index: 10
+        }))
+    );
+    assert_eq!(decoder.update(b"YmFyYmF6", &mut output).unwrap(), b"barbaz");
+    assert_eq!(decoder.finish(&mut output).unwrap(), b"");
+}
+
+#[test]
 fn decoder_reports_offsets_from_the_start_of_the_stream() {
     let mut decoder = Base64Unpadded::decoder();
     let mut output = [0_u8; 3];

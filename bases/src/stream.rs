@@ -142,47 +142,52 @@ impl<C: Codec> Encoder<C> {
         }
 
         let input_quantum = C::Profile::INPUT_QUANTUM;
-        let encoded_quantum = C::Profile::ENCODED_QUANTUM;
         let out = &mut output[..required];
-        let mut input_index = 0;
-        let mut output_index = 0;
+        let written = if required == 0 {
+            copy_fragment(&mut self.pending[self.pending_len..], input);
+            self.pending_len += input.len();
+            0
+        } else if self.pending_len == 0 && input.len().is_multiple_of(input_quantum) {
+            encode_complete::<C>(input, out)
+        } else {
+            self.encode_buffered(input, out)
+        };
 
-        if self.pending_len != 0 {
-            let needed = input_quantum - self.pending_len;
-            let taken = needed.min(input.len());
-            self.pending[self.pending_len..self.pending_len + taken]
-                .copy_from_slice(&input[..taken]);
-            self.pending_len += taken;
-            input_index += taken;
-
-            if self.pending_len == input_quantum {
-                output_index += C::Profile::encode_quantum_impl(
-                    &self.pending[..input_quantum],
-                    codec::as_uninit_slice(&mut out[output_index..output_index + encoded_quantum]),
-                );
-                self.pending_len = 0;
-            }
-        }
-
-        if self.pending_len == 0 {
-            let remaining = &input[input_index..];
-            let complete_len = remaining.len() / input_quantum * input_quantum;
-            if complete_len != 0 {
-                output_index += C::Profile::encode_impl(
-                    &remaining[..complete_len],
-                    codec::as_uninit_slice(&mut out[output_index..]),
-                );
-            }
-
-            let trailing = &remaining[complete_len..];
-            self.pending[..trailing.len()].copy_from_slice(trailing);
-            self.pending_len = trailing.len();
-        }
-
-        debug_assert_eq!(output_index, required);
+        debug_assert_eq!(written, required);
         #[allow(unsafe_code)]
         // SAFETY: Binary-to-text backends always write ASCII bytes into `out`.
         Ok(unsafe { codec::ascii_to_str_mut(out) })
+    }
+
+    #[inline]
+    fn encode_buffered(&mut self, input: &[u8], out: &mut [u8]) -> usize {
+        let input_quantum = C::Profile::INPUT_QUANTUM;
+        let mut remaining = input;
+        let mut written = 0;
+
+        // The caller checked that at least one full quantum is available.
+        if self.pending_len != 0 {
+            let (head, rest) = input.split_at(input_quantum - self.pending_len);
+            copy_fragment(&mut self.pending[self.pending_len..], head);
+            written = C::Profile::encode_quantum_impl(
+                &self.pending[..input_quantum],
+                codec::as_uninit_slice(&mut out[..C::Profile::ENCODED_QUANTUM]),
+            );
+            self.pending_len = 0;
+            remaining = rest;
+        }
+
+        let complete_len = remaining.len() / input_quantum * input_quantum;
+        let (complete, trailing) = remaining.split_at(complete_len);
+        if !complete.is_empty() {
+            written += encode_complete::<C>(complete, &mut out[written..]);
+        }
+        if !trailing.is_empty() {
+            copy_fragment(&mut self.pending, trailing);
+            self.pending_len = trailing.len();
+        }
+
+        written
     }
 
     /// Finishes the stream, returning the final encoded prefix of `output`.
@@ -348,107 +353,74 @@ impl<C: Codec> Decoder<C> {
         let combined_len = self.pending_len + input.len();
         let encoded_quantum = C::Profile::ENCODED_QUANTUM;
         let process_len = combined_len / encoded_quantum * encoded_quantum;
-        let pending_offset = self.pending_offset();
 
-        let (padding, padding_reduction, padding_index) = match C::Profile::DECODE_PADDING {
-            DecodePadding::Forbidden => (0, 0, None),
-            DecodePadding::Required | DecodePadding::Optional => analyze_padding::<C>(
+        // A partial quantum cannot produce output or report a decoding error yet.
+        if process_len == 0 {
+            copy_fragment(&mut self.pending[self.pending_len..], input);
+            self.pending_len = combined_len;
+            self.total_input_len = total_input_len;
+            return Ok(&mut output[..0]);
+        }
+
+        let input_quantum = C::Profile::INPUT_QUANTUM;
+        let capacity = process_len / encoded_quantum * input_quantum;
+        let no_padding = matches!(C::Profile::DECODE_PADDING, DecodePadding::Forbidden);
+        if self.pending_len == 0
+            && process_len == input.len()
+            && (no_padding || input.last() != Some(&b'='))
+        {
+            let out = decode_output(output, capacity)?;
+            let written = decode_complete::<C>(input, out, 0).map_err(|error| {
+                adjust_decode_error(error, self.total_input_len, total_input_len)
+            })?;
+            debug_assert_eq!(written, capacity);
+            self.total_input_len = total_input_len;
+            return Ok(out);
+        }
+
+        let mut offset = self.pending_offset();
+        let (padding, reduction, padding_index) = if no_padding {
+            (0, 0, None)
+        } else {
+            analyze_padding::<C>(
                 &self.pending[..self.pending_len],
                 input,
                 process_len,
-                pending_offset,
-            )?,
+                offset,
+            )?
         };
+        let required = capacity - reduction;
+        let out = decode_output(output, required)?;
+        let (mut complete, trailing) = input.split_at(process_len - self.pending_len);
+        let mut written = 0;
 
-        let input_quantum = C::Profile::INPUT_QUANTUM;
-        let complete_quanta = process_len / encoded_quantum;
-        let required = complete_quanta * input_quantum - padding_reduction;
-        if output.len() < required {
-            return Err(DecodeSliceError::OutputTooSmall {
-                required,
-                available: output.len(),
-            });
+        // Complete the buffered quantum in a local copy so a later error allows retry.
+        if self.pending_len != 0 {
+            let (head, rest) = complete.split_at(encoded_quantum - self.pending_len);
+            let mut first = self.pending;
+            copy_fragment(&mut first[self.pending_len..], head);
+            let (size, first_padding) = if rest.is_empty() {
+                (required, padding)
+            } else {
+                (input_quantum, 0)
+            };
+            written =
+                decode_complete::<C>(&first[..encoded_quantum], &mut out[..size], first_padding)
+                    .map_err(|error| adjust_decode_error(error, offset, total_input_len))?;
+            offset += encoded_quantum;
+            complete = rest;
         }
 
-        let out = &mut output[..required];
-        // Commit state only after the whole chunk validates, so a late error
-        // leaves buffered input and global offsets available for retry.
-        let mut pending = self.pending;
-        let mut pending_len = self.pending_len;
-        let mut input_index = 0;
-        let mut output_index = 0;
-
-        if pending_len != 0 {
-            let needed = encoded_quantum - pending_len;
-            let taken = needed.min(input.len());
-            pending[pending_len..pending_len + taken].copy_from_slice(&input[..taken]);
-            pending_len += taken;
-            input_index += taken;
-
-            if pending_len == encoded_quantum {
-                let remaining_complete_len =
-                    (input.len() - input_index) / encoded_quantum * encoded_quantum;
-                let written = if padding != 0 && remaining_complete_len == 0 {
-                    let plan = DecodePlan {
-                        required: input_quantum - padding_reduction,
-                        data_len: encoded_quantum - padding,
-                        complete_len: 0,
-                        padding,
-                    };
-                    C::Profile::decode_with_plan_impl(
-                        &pending[..encoded_quantum],
-                        plan,
-                        codec::as_uninit_slice(
-                            &mut out[output_index..output_index + plan.required],
-                        ),
-                    )
-                } else {
-                    C::Profile::decode_quantum_impl(
-                        &pending[..encoded_quantum],
-                        codec::as_uninit_slice(
-                            &mut out[output_index..output_index + input_quantum],
-                        ),
-                    )
-                }
-                .map_err(|error| adjust_decode_error(error, pending_offset, total_input_len))?;
-                output_index += written;
-                pending_len = 0;
-            }
-        }
-
-        if pending_len == 0 {
-            let remaining = &input[input_index..];
-            let complete_len = remaining.len() / encoded_quantum * encoded_quantum;
-            if complete_len != 0 {
-                let offset = self.total_input_len + input_index;
-                let chunk_required =
-                    (complete_len / encoded_quantum) * input_quantum - padding_reduction;
-                let chunk_data_len = complete_len - padding;
-                let plan = DecodePlan {
-                    required: chunk_required,
-                    data_len: chunk_data_len,
-                    complete_len: (chunk_data_len / encoded_quantum) * encoded_quantum,
-                    padding,
-                };
-                output_index += C::Profile::decode_with_plan_impl(
-                    &remaining[..complete_len],
-                    plan,
-                    codec::as_uninit_slice(&mut out[output_index..]),
-                )
+        if !complete.is_empty() {
+            written += decode_complete::<C>(complete, &mut out[written..], padding)
                 .map_err(|error| adjust_decode_error(error, offset, total_input_len))?;
-            }
-
-            let trailing = &remaining[complete_len..];
-            pending[..trailing.len()].copy_from_slice(trailing);
-            pending_len = trailing.len();
         }
+        debug_assert_eq!(written, required);
 
-        self.pending = pending;
-        self.pending_len = pending_len;
+        copy_fragment(&mut self.pending, trailing);
+        self.pending_len = trailing.len();
         self.total_input_len = total_input_len;
         self.padding_index = padding_index;
-
-        debug_assert_eq!(output_index, required);
         Ok(out)
     }
 
@@ -493,6 +465,65 @@ impl<C: Codec> Default for Decoder<C> {
     }
 }
 
+// Copy a fragment into the start of the buffer. Fixed lengths keep short copies inline.
+#[inline(always)]
+fn copy_fragment(output: &mut [u8], input: &[u8]) {
+    match input.len() {
+        0 => {}
+        1 => output[0] = input[0],
+        2 => output[..2].copy_from_slice(input),
+        3 => output[..3].copy_from_slice(input),
+        4 => output[..4].copy_from_slice(input),
+        5 => output[..5].copy_from_slice(input),
+        6 => output[..6].copy_from_slice(input),
+        7 => output[..7].copy_from_slice(input),
+        n => output[..n].copy_from_slice(input),
+    }
+}
+
+#[inline]
+fn encode_complete<C: Codec>(input: &[u8], output: &mut [u8]) -> usize {
+    let out = codec::as_uninit_slice(output);
+    if input.len() == C::Profile::INPUT_QUANTUM {
+        C::Profile::encode_quantum_impl(input, out)
+    } else {
+        C::Profile::encode_impl(input, out)
+    }
+}
+
+#[inline]
+fn decode_output(output: &mut [u8], required: usize) -> Result<&mut [u8], DecodeSliceError> {
+    let available = output.len();
+    output
+        .get_mut(..required)
+        .ok_or(DecodeSliceError::OutputTooSmall {
+            required,
+            available,
+        })
+}
+
+// The caller supplies the exact output slice for these complete encoded quanta.
+#[inline]
+fn decode_complete<C: Codec>(
+    input: &[u8],
+    output: &mut [u8],
+    padding: usize,
+) -> Result<usize, DecodeError> {
+    let quantum = C::Profile::ENCODED_QUANTUM;
+    if input.len() == quantum && padding == 0 {
+        return C::Profile::decode_quantum_impl(input, codec::as_uninit_slice(output));
+    }
+
+    let data_len = input.len() - padding;
+    let plan = DecodePlan {
+        required: output.len(),
+        data_len,
+        complete_len: data_len / quantum * quantum,
+        padding,
+    };
+    C::Profile::decode_with_plan_impl(input, plan, codec::as_uninit_slice(output))
+}
+
 fn analyze_padding<C: Codec>(
     pending: &[u8],
     input: &[u8],
@@ -501,9 +532,7 @@ fn analyze_padding<C: Codec>(
 ) -> Result<(usize, usize, Option<usize>), DecodeError> {
     let combined_len = pending.len() + input.len();
 
-    if process_len == 0 {
-        return Ok((0, 0, None));
-    }
+    debug_assert_ne!(process_len, 0);
 
     let reject_padding = |start: usize| {
         let mut quantum = start..start + C::Profile::ENCODED_QUANTUM;

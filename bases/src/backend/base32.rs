@@ -263,13 +263,15 @@ pub fn encode<const EXTENDED_HEX: bool, const PADDED: bool, const UPPERCASE: boo
     let required = encoded_len::<PADDED>(input.len()).expect("encoded length overflow");
     assert!(output.len() >= required, "output buffer too small");
 
-    let (input_index, output_index) = match arch::encode::<EXTENDED_HEX, UPPERCASE>(input, output) {
-        Some(progress) => progress,
-        None if input.len() >= SCALAR_BULK_QUANTA * 5 => {
-            return encode_scalar_bulk::<EXTENDED_HEX, PADDED, UPPERCASE>(input, output);
-        }
-        None => (0, 0),
-    };
+    let (input_index, output_index) =
+        match arch::encode::<EXTENDED_HEX, PADDED, UPPERCASE>(input, output) {
+            Some((consumed, written)) if consumed == input.len() => return written,
+            Some(progress) => progress,
+            None if input.len() >= SCALAR_BULK_QUANTA * 5 => {
+                return encode_scalar_bulk::<EXTENDED_HEX, PADDED, UPPERCASE>(input, output);
+            }
+            None => (0, 0),
+        };
     encode_scalar_from::<EXTENDED_HEX, PADDED, UPPERCASE>(input, output, input_index, output_index)
 }
 
@@ -479,56 +481,39 @@ fn encode_scalar_from<const EXTENDED_HEX: bool, const PADDED: bool, const UPPERC
         output_index += 8;
     }
 
-    let tail_len = input.len() - input_index;
-    if tail_len != 0 {
-        let rem = &input[input_index..];
-        let (written_syms, pad_len) = match rem {
-            [b0] => {
-                output[output_index].write(alphabet[usize::from(b0 >> 3)]);
-                output[output_index + 1].write(alphabet[usize::from((b0 << 2) & 0x1f)]);
-                (2, 6)
-            }
-            [b0, b1] => {
-                output[output_index].write(alphabet[usize::from(b0 >> 3)]);
-                output[output_index + 1]
-                    .write(alphabet[usize::from(((b0 << 2) | (b1 >> 6)) & 0x1f)]);
-                output[output_index + 2].write(alphabet[usize::from((b1 >> 1) & 0x1f)]);
-                output[output_index + 3].write(alphabet[usize::from((b1 << 4) & 0x1f)]);
-                (4, 4)
-            }
-            [b0, b1, b2] => {
-                output[output_index].write(alphabet[usize::from(b0 >> 3)]);
-                output[output_index + 1]
-                    .write(alphabet[usize::from(((b0 << 2) | (b1 >> 6)) & 0x1f)]);
-                output[output_index + 2].write(alphabet[usize::from((b1 >> 1) & 0x1f)]);
-                output[output_index + 3]
-                    .write(alphabet[usize::from(((b1 << 4) | (b2 >> 4)) & 0x1f)]);
-                output[output_index + 4].write(alphabet[usize::from((b2 << 1) & 0x1f)]);
-                (5, 3)
-            }
-            [b0, b1, b2, b3] => {
-                output[output_index].write(alphabet[usize::from(b0 >> 3)]);
-                output[output_index + 1]
-                    .write(alphabet[usize::from(((b0 << 2) | (b1 >> 6)) & 0x1f)]);
-                output[output_index + 2].write(alphabet[usize::from((b1 >> 1) & 0x1f)]);
-                output[output_index + 3]
-                    .write(alphabet[usize::from(((b1 << 4) | (b2 >> 4)) & 0x1f)]);
-                output[output_index + 4]
-                    .write(alphabet[usize::from(((b2 << 1) | (b3 >> 7)) & 0x1f)]);
-                output[output_index + 5].write(alphabet[usize::from((b3 >> 2) & 0x1f)]);
-                output[output_index + 6].write(alphabet[usize::from((b3 << 3) & 0x1f)]);
-                (7, 1)
-            }
-            _ => unreachable!(),
-        };
-        output_index += written_syms;
-        if PADDED {
-            output[output_index..output_index + pad_len].fill(MaybeUninit::new(b'='));
-            output_index += pad_len;
-        }
-    }
-
+    // Each partial quantum has a fixed number of symbols. Zero the unused bits.
+    let out = &mut output[output_index..];
     output_index
+        + match input[input_index..] {
+            [] => 0,
+            [a] => encode_tail::<PADDED, 2>(alphabet, [a, 0, 0, 0, 0], out),
+            [a, b] => encode_tail::<PADDED, 4>(alphabet, [a, b, 0, 0, 0], out),
+            [a, b, c] => encode_tail::<PADDED, 5>(alphabet, [a, b, c, 0, 0], out),
+            [a, b, c, d] => encode_tail::<PADDED, 7>(alphabet, [a, b, c, d, 0], out),
+            _ => unreachable!(),
+        }
+}
+
+#[inline(always)]
+fn encode_tail<const PADDED: bool, const USED: usize>(
+    alphabet: &[u8; 32],
+    tail: [u8; 5],
+    output: &mut [MaybeUninit<u8>],
+) -> usize {
+    let mut symbols = encode_quantum_5(alphabet, &tail);
+    if PADDED {
+        symbols[USED..].fill(b'=');
+        backend::write_bytes(output, symbols);
+        8
+    } else {
+        backend::write_bytes(
+            output,
+            *symbols
+                .first_chunk::<USED>()
+                .expect("at most seven symbols"),
+        );
+        USED
+    }
 }
 
 #[inline]
