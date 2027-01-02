@@ -25,7 +25,7 @@ mod aarch64;
 mod x86;
 
 #[inline]
-pub fn encode<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
+pub fn encode<const EXTENDED_HEX: bool, const UPPERCASE: bool, const PADDED: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> Option<(usize, usize)> {
@@ -43,7 +43,7 @@ pub fn encode<const EXTENDED_HEX: bool, const UPPERCASE: bool>(
         any(feature = "std", target_feature = "avx2", target_feature = "ssse3")
     ))]
     {
-        return x86::encode::<EXTENDED_HEX, UPPERCASE>(input, output);
+        return x86::encode::<EXTENDED_HEX, UPPERCASE, PADDED>(input, output);
     }
 
     #[allow(unreachable_code)]
