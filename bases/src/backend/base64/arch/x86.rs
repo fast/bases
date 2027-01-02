@@ -262,7 +262,10 @@ fn encode_128_consts<const URL_SAFE_ALPHABET: bool>() -> (
 ) {
     let shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     let mask0 = _mm_set1_epi32(0x0FC0_FC00);
-    let mul0 = _mm_set1_epi32(0x0400_0040);
+    // Use powers of two plus one to keep LLVM from replacing PMULHUW with shifts and packing.
+    // After masking, each power-of-two product is a multiple of 2^16, so adding the masked
+    // input changes only the low 16 bits.
+    let mul0 = _mm_set1_epi32(0x0401_0041);
     let mask1 = _mm_set1_epi32(0x003F_03F0);
     let mul1 = _mm_set1_epi32(0x0100_0010);
     let c51 = _mm_set1_epi8(51);

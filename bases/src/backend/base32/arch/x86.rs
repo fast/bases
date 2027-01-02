@@ -306,8 +306,11 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
         0x0F80_u16 as i16,
         0x03E0_u16 as i16,
     );
+    // Use powers of two plus one to keep LLVM from replacing PMULHUW with shifts and packing.
+    // After masking, each power-of-two product is a multiple of 2^16, so adding the masked
+    // input changes only the low 16 bits.
     let even_mul = _mm_setr_epi16(
-        0x0020, 0x0080, 0x0200, 0x0800, 0x0020, 0x0080, 0x0200, 0x0800,
+        0x0021, 0x0081, 0x0201, 0x0801, 0x0021, 0x0081, 0x0201, 0x0801,
     );
     let odd_mask = _mm_setr_epi16(
         0x07C0, 0x01F0, 0x007C, 0x001F, 0x07C0, 0x01F0, 0x007C, 0x001F,
