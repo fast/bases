@@ -274,18 +274,9 @@ fn encode_128_consts<const URL_SAFE_ALPHABET: bool>() -> (
 
 #[inline]
 #[target_feature(enable = "ssse3")]
-#[allow(clippy::too_many_arguments)]
-fn encode_chunk_12(
-    raw: __m128i,
-    shuf: __m128i,
-    mask0: __m128i,
-    mul0: __m128i,
-    mask1: __m128i,
-    mul1: __m128i,
-    c51: __m128i,
-    c25: __m128i,
-    offset_lut: __m128i,
-) -> __m128i {
+fn encode_chunk_12<const URL_SAFE_ALPHABET: bool>(raw: __m128i) -> __m128i {
+    let (shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut) =
+        encode_128_consts::<URL_SAFE_ALPHABET>();
     let w = _mm_shuffle_epi8(raw, shuf);
     // The masks make both products exact multiples of 2^15, so rounding
     // changes nothing. A signed wrap contributes a multiple of 64.
@@ -316,21 +307,13 @@ simd_fn! {
             return (0, 0);
         }
 
-        let mut in_ptr = input.as_ptr();
-        let mut out_ptr = output.as_mut_ptr().cast::<u8>();
-        let (shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut) =
-            encode_128_consts::<URL_SAFE_ALPHABET>();
-        for _ in 0..chunks {
-            // SAFETY: `chunks > 0` implies `input.len() >= (chunks - 1) * 12 + 16`.
-            let raw = unsafe { _mm_loadu_si128(in_ptr.cast()) };
-            let ascii = encode_chunk_12(raw, shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut);
-            // SAFETY: `output.len() >= chunks * 16`, so `out_ptr` is valid for 16 writes and
-            // advancing both pointers stays in bounds.
-            unsafe {
-                _mm_storeu_si128(out_ptr.cast(), ascii);
-                in_ptr = in_ptr.add(12);
-                out_ptr = out_ptr.add(16);
-            }
+        let (outputs, _) = output.as_chunks_mut::<16>();
+        for (i, out) in outputs[..chunks].iter_mut().enumerate() {
+            // SAFETY: The chunk count reserves four bytes beyond each twelve-byte group.
+            let raw = unsafe { _mm_loadu_si128(input.as_ptr().add(i * 12).cast()) };
+            let ascii = encode_chunk_12::<URL_SAFE_ALPHABET>(raw);
+            // SAFETY: Each output array contains exactly sixteen writable bytes.
+            unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), ascii) };
         }
         (chunks * 12, chunks * 16)
     }
@@ -347,36 +330,29 @@ simd_fn! {
         let chunks = groups / 8;
         let in_ptr = input.as_ptr();
         let out_ptr = output.as_mut_ptr().cast::<u8>();
-        let (sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128) =
-            encode_128_consts::<URL_SAFE_ALPHABET>();
-
-        // The caller provides four complete groups at offset q.
-        let small = |q: usize| {
-            // SAFETY: The two loads cover exactly twelve input bytes.
-            let src = unsafe { in_ptr.add(q * 3) };
-            // SAFETY: The first eight bytes are within the four groups.
-            let low = unsafe { _mm_loadl_epi64(src.cast()) };
-            // SAFETY: Bytes 4 through 11 lie in the four input groups.
-            let high = unsafe { _mm_loadl_epi64(src.add(4).cast()) };
-            let raw = _mm_blend_epi16::<0x30>(low, _mm_slli_si128::<4>(high));
-            let ascii = encode_chunk_12(
-                raw, sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128,
-            );
-            // SAFETY: Four complete groups provide sixteen output bytes.
-            unsafe { _mm_storeu_si128(out_ptr.add(q * 4).cast(), ascii) };
-        };
         if chunks == 0 {
             if groups < 4 {
                 return (0, 0);
             }
+            // Each window covers exactly four complete groups, including the last one.
+            let small = |q: usize| {
+                let bytes = input[q * 3..].first_chunk::<12>().expect("four complete groups");
+                // SAFETY: Both eight-byte loads fit within the twelve-byte window.
+                let (low, high) = unsafe {
+                    (_mm_loadl_epi64(bytes.as_ptr().cast()), _mm_loadl_epi64(bytes.as_ptr().add(4).cast()))
+                };
+                let raw = _mm_blend_epi16::<0x30>(low, _mm_slli_si128::<4>(high));
+                let ascii = encode_chunk_12::<URL_SAFE_ALPHABET>(raw);
+                // SAFETY: Both calls satisfy q + 4 <= groups, so the store fits.
+                unsafe { _mm_storeu_si128(out_ptr.add(q * 4).cast(), ascii) };
+            };
             small(0);
-            if groups >= 5 {
+            if groups > 4 {
                 small(groups - 4);
-                return (groups * 3, groups * 4);
             }
-            return (12, 16);
-        }
-        {
+        } else {
+            let (sh_128, m0_128, _, m1_128, ml1_128, c51_128, c25_128, lut_128) =
+                encode_128_consts::<URL_SAFE_ALPHABET>();
             let low_shuf = _mm_add_epi8(sh_128, _mm_set1_epi8(4));
             let shuf = _mm256_set_m128i(sh_128, low_shuf);
             let edge_shuf = _mm256_set_m128i(low_shuf, sh_128);
@@ -399,26 +375,26 @@ simd_fn! {
             };
             // First and last blocks never read beyond their 24-byte inputs.
             let encode_edge = |q: usize| {
-                // SAFETY: Callers pass q + 8 <= groups, which bounds both reads and the write.
-                unsafe {
+                debug_assert!(q <= groups - 8);
+                // SAFETY: The two overlapping loads fit within eight complete groups.
+                let (lo, hi) = unsafe {
                     let src = in_ptr.add(q * 3);
-                    let lo = _mm_loadu_si128(src.cast());
-                    let hi = _mm_loadu_si128(src.add(8).cast());
-                    let raw = _mm256_set_m128i(hi, lo);
-                    _mm256_storeu_si256(out_ptr.add(q * 4).cast(), encode(raw, edge_shuf));
-                }
+                    (_mm_loadu_si128(src.cast()), _mm_loadu_si128(src.add(8).cast()))
+                };
+                let ascii = encode(_mm256_set_m128i(hi, lo), edge_shuf);
+                // SAFETY: Each caller passes q + 8 <= groups, so the store fits.
+                unsafe { _mm256_storeu_si256(out_ptr.add(q * 4).cast(), ascii) };
             };
 
             encode_edge(0);
             if chunks > 1 {
                 let last = chunks - 1;
                 for chunk in 1..last {
-                    // SAFETY: The load starts inside the input and ends before the last block ends.
-                    // The chunk count also guarantees 32 writable bytes for this block.
-                    unsafe {
-                        let raw = _mm256_loadu_si256(in_ptr.add(chunk * 24 - 4).cast());
-                        _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), encode(raw, shuf));
-                    }
+                    // SAFETY: An interior load borrows four bytes from each adjacent block.
+                    let raw = unsafe { _mm256_loadu_si256(in_ptr.add(chunk * 24 - 4).cast()) };
+                    let ascii = encode(raw, shuf);
+                    // SAFETY: Each complete chunk has 32 writable bytes.
+                    unsafe { _mm256_storeu_si256(out_ptr.add(chunk * 32).cast(), ascii) };
                 }
                 encode_edge(last * 8);
             }
@@ -433,8 +409,13 @@ simd_fn! {
 
 #[inline]
 #[target_feature(enable = "ssse3")]
-fn decode_128_tables<const URL_SAFE_ALPHABET: bool>()
--> (__m128i, __m128i, __m128i, __m128i, __m128i, __m128i) {
+fn pack_shuffle() -> __m128i {
+    _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1)
+}
+
+#[inline]
+#[target_feature(enable = "ssse3")]
+fn decode_chunk_16<const URL_SAFE_ALPHABET: bool>(v: __m128i) -> Option<__m128i> {
     let hi_mask = load_16(&HI_MASK);
     let lo_mask = load_16(if URL_SAFE_ALPHABET {
         &LO_MASK_URL
@@ -446,35 +427,14 @@ fn decode_128_tables<const URL_SAFE_ALPHABET: bool>()
     } else {
         &ROLL_STD
     });
-    let pack_shuf = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+    let pack_shuf = pack_shuffle();
     let special_ch = _mm_set1_epi8(if URL_SAFE_ALPHABET { b'_' } else { b'/' } as i8);
     let special_adj = _mm_set1_epi8(if URL_SAFE_ALPHABET { 33 } else { 3 });
-    (
-        hi_mask,
-        lo_mask,
-        roll_tbl,
-        pack_shuf,
-        special_ch,
-        special_adj,
-    )
-}
+    let mask_0f = _mm_set1_epi8(0x0f);
+    let mul_0140 = _mm_set1_epi32(0x0140_0140);
+    let mul_0001_1000 = _mm_set1_epi32(0x0001_1000);
+    let zero = _mm_setzero_si128();
 
-#[inline]
-#[target_feature(enable = "ssse3")]
-#[allow(clippy::too_many_arguments)]
-fn decode_chunk_16<const URL_SAFE_ALPHABET: bool>(
-    v: __m128i,
-    hi_mask: __m128i,
-    lo_mask: __m128i,
-    roll_tbl: __m128i,
-    pack_shuf: __m128i,
-    special_ch: __m128i,
-    special_adj: __m128i,
-    mask_0f: __m128i,
-    mul_0140: __m128i,
-    mul_0001_1000: __m128i,
-    zero: __m128i,
-) -> Option<__m128i> {
     let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
     let lo = _mm_and_si128(v, mask_0f);
     let chk = _mm_and_si128(_mm_shuffle_epi8(hi_mask, hi), _mm_shuffle_epi8(lo_mask, lo));
@@ -518,78 +478,40 @@ unsafe fn store_12_ssse3(out_ptr: *mut u8, res: __m128i) {
 #[inline]
 #[target_feature(enable = "ssse3")]
 unsafe fn decode_ssse3<const URL_SAFE_ALPHABET: bool>(
-    mut in_ptr: *const u8,
-    mut out_ptr: *mut u8,
+    in_ptr: *const u8,
+    out_ptr: *mut u8,
     chunks: usize,
     out_len: usize,
 ) -> (usize, bool) {
     let wide_chunks = (out_len.saturating_sub(4) / 12).min(chunks);
-    let mut done = 0;
-    let (hi_mask, lo_mask, roll_tbl, pack_shuf, special_ch, special_adj) =
-        decode_128_tables::<URL_SAFE_ALPHABET>();
-    let mask_0f = _mm_set1_epi8(0x0f);
-    let mul_0140 = _mm_set1_epi32(0x0140_0140);
-    let mul_0001_1000 = _mm_set1_epi32(0x0001_1000);
-    let zero = _mm_setzero_si128();
-
-    while done < wide_chunks {
-        // SAFETY: `done < wide_chunks <= chunks` guarantees 16 readable bytes at `in_ptr`.
-        let v = unsafe { _mm_loadu_si128(in_ptr.cast()) };
-        let Some(res) = decode_chunk_16::<URL_SAFE_ALPHABET>(
-            v,
-            hi_mask,
-            lo_mask,
-            roll_tbl,
-            pack_shuf,
-            special_ch,
-            special_adj,
-            mask_0f,
-            mul_0140,
-            mul_0001_1000,
-            zero,
-        ) else {
-            return (done, true);
+    let decode = |i: usize| {
+        debug_assert!(i < chunks);
+        // SAFETY: Each complete chunk has 16 readable bytes.
+        let v = unsafe { _mm_loadu_si128(in_ptr.add(i * 16).cast()) };
+        decode_chunk_16::<URL_SAFE_ALPHABET>(v)
+    };
+    for i in 0..wide_chunks {
+        let Some(value) = decode(i) else {
+            return (i, true);
         };
-        // SAFETY: `done < wide_chunks <= chunks` guarantees `done * 12 + 16 <= out_len`, in-place
-        // writes lag behind `in_ptr`, and advancing `in_ptr`/`out_ptr` by 16 and 12 bytes stays
-        // within both buffers.
-        unsafe {
-            _mm_storeu_si128(out_ptr.cast(), res);
-            in_ptr = in_ptr.add(16);
-            out_ptr = out_ptr.add(12);
-        }
-        done += 1;
+        // SAFETY: The store fits within out_len and ends before the next unread chunk.
+        unsafe { _mm_storeu_si128(out_ptr.add(i * 12).cast(), value) };
     }
 
-    if done < chunks {
-        // SAFETY: `done < chunks` guarantees 16 readable bytes at `in_ptr`.
-        let v = unsafe { _mm_loadu_si128(in_ptr.cast()) };
-        let Some(res) = decode_chunk_16::<URL_SAFE_ALPHABET>(
-            v,
-            hi_mask,
-            lo_mask,
-            roll_tbl,
-            pack_shuf,
-            special_ch,
-            special_adj,
-            mask_0f,
-            mul_0140,
-            mul_0001_1000,
-            zero,
-        ) else {
-            return (done, true);
+    // Only the last chunk can lack space for a wide store.
+    if wide_chunks < chunks {
+        let Some(value) = decode(wide_chunks) else {
+            return (wide_chunks, true);
         };
-        // SAFETY: `done < chunks` guarantees 12 writable bytes at `out_ptr`, and this chunk's input
-        // was already loaded so in-place writes do not overwrite unread input.
-        unsafe { store_12_ssse3(out_ptr, res) };
-        done += 1;
+        // SAFETY: The last input chunk was read and its exact output fits.
+        unsafe { store_12_ssse3(out_ptr.add(wide_chunks * 12), value) };
     }
-    (done, false)
+    (chunks, false)
 }
 
 /// # Safety
 ///
-/// Requires AVX2 and 28 writable bytes. The next block overwrites the last four bytes.
+/// Requires AVX2 and 28 writable bytes. Only the first 24 bytes count as output.
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -622,13 +544,12 @@ unsafe fn store_24_avx2(out_ptr: *mut u8, res: __m256i) {
 /// Caller must ensure `in_ptr` is valid for `chunks_16 * 16` reads, `out_ptr` is valid for
 /// `out_len >= chunks_16 * 12` writes, and AVX2 is enabled. `out_ptr` must either not overlap
 /// `in_ptr` or equal `in_ptr` (each iteration loads 32 or 16 input bytes before writing, and
-/// bounded wide stores satisfy `24k + 28 <= 32(k + 1)` and `12k + 16 <= 16(k + 1)` so `out_ptr`
-/// never overtakes unread input).
+/// wide stores satisfy `24k + 28 <= 32(k + 1)`. The last 16-byte block writes exactly 12 bytes).
 #[cfg(any(feature = "std", target_feature = "avx2"))]
 #[target_feature(enable = "avx2")]
 unsafe fn decode_avx2<const URL_SAFE_ALPHABET: bool, const BATCH: bool>(
-    mut in_ptr: *const u8,
-    mut out_ptr: *mut u8,
+    in_ptr: *const u8,
+    out_ptr: *mut u8,
     chunks_16: usize,
     out_len: usize,
 ) -> (usize, bool) {
@@ -638,8 +559,6 @@ unsafe fn decode_avx2<const URL_SAFE_ALPHABET: bool, const BATCH: bool>(
     // overlap at the last full chunk and, when present, the final 16-byte input chunk.
     let spare = out_len - chunks_32 * 24;
 
-    let (hi_128, lo_128, roll_128, shuf_128, spec_ch_128, spec_adj_128) =
-        decode_128_tables::<URL_SAFE_ALPHABET>();
     if chunks_32 > 0 {
         // Every earlier chunk has another full output block after it. Only the last
         // full chunk needs to check the remaining space for an overlapping store.
@@ -655,7 +574,7 @@ unsafe fn decode_avx2<const URL_SAFE_ALPHABET: bool, const BATCH: bool>(
         let hi_mask = _mm256_set_m128i(required, required);
         let lo_mask = _mm256_set_m128i(allowed, allowed);
         let roll_tbl = _mm256_set_m128i(delta, delta);
-        let pack_shuf = _mm256_set_m128i(shuf_128, shuf_128);
+        let pack_shuf = _mm256_set_m128i(pack_shuffle(), pack_shuffle());
         let mask_0f = _mm256_set1_epi8(0x0f);
         let mul_0140 = _mm256_set1_epi32(0x0140_0140);
         let mul_0001_1000 = _mm256_set1_epi32(0x0001_1000);
@@ -677,134 +596,89 @@ unsafe fn decode_avx2<const URL_SAFE_ALPHABET: bool, const BATCH: bool>(
             (_mm256_testc_si256(allowed, required) != 0).then_some(value)
         };
 
+        let store = |i: usize, value| {
+            debug_assert!(i < wide_32);
+            // SAFETY: Each wide block has 28 writable bytes and was loaded before this call.
+            unsafe { store_wide_avx2(out_ptr.add(i * 24), value) };
+        };
+        let decode_wide = |i: usize| {
+            // SAFETY: Both loops pass i < wide_32. The load precedes the overlapping
+            // store and 24 * i + 28 <= 32 * (i + 1), including in-place decoding.
+            let v = unsafe { _mm256_loadu_si256(in_ptr.add(i * 32).cast()) };
+            let value = decode(v)?;
+            store(i, value);
+            Some(())
+        };
+        let mut done = 0;
         if BATCH {
             // Reject early errors before loading a full batch.
-            for _ in 0..wide_32.min(4) {
-                // SAFETY: Each wide chunk has 32 readable bytes.
-                let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
-                let Some(value) = decode(v) else {
-                    return (done_16, true);
-                };
-                // SAFETY: Each wide chunk has 28 writable bytes. All 32 input bytes have
-                // been loaded before the store, so in-place writes cannot overtake reads.
-                unsafe {
-                    store_wide_avx2(out_ptr, value);
-                    in_ptr = in_ptr.add(32);
-                    out_ptr = out_ptr.add(24);
+            while done < wide_32.min(4) {
+                if decode_wide(done).is_none() {
+                    return (done * 2, true);
                 }
-                done_16 += 2;
+                done += 1;
             }
 
             let invalid = |bits| _mm256_testz_si256(bits, bits) == 0;
-            while wide_32 - done_16 / 2 >= 4 {
+            while wide_32 - done >= 4 {
                 // Load the whole batch before writing in place.
                 let lanes: [(__m256i, __m256i); 4] = core::array::from_fn(|i| {
                     // SAFETY: The batch has only complete vectors.
                     let (allowed, required, value) =
-                        unpack(unsafe { _mm256_loadu_si256(in_ptr.add(i * 32).cast()) });
+                        unpack(unsafe { _mm256_loadu_si256(in_ptr.add((done + i) * 32).cast()) });
                     (_mm256_andnot_si256(allowed, required), value)
                 });
                 let first = _mm256_or_si256(lanes[0].0, lanes[1].0);
                 let second = _mm256_or_si256(lanes[2].0, lanes[3].0);
                 if invalid(_mm256_or_si256(first, second)) {
-                    // A nonzero reduction guarantees a failure in one of the two pairs.
-                    let count = if invalid(first) {
+                    // Find the first invalid pair, then check its first block.
+                    let prefix = if invalid(first) {
                         usize::from(!invalid(lanes[0].0))
                     } else {
                         2 + usize::from(!invalid(lanes[2].0))
                     };
-                    for (_, value) in lanes.into_iter().take(count) {
-                        // SAFETY: The batch has been loaded and every wide store fits.
-                        unsafe {
-                            store_wide_avx2(out_ptr, value);
-                            out_ptr = out_ptr.add(24);
-                        }
+                    for (_, value) in lanes.into_iter().take(prefix) {
+                        store(done, value);
+                        done += 1;
                     }
-                    return (done_16 + count * 2, true);
+                    return (done * 2, true);
                 }
-                // SAFETY: All wide stores fit, and the input advances faster than the output.
-                unsafe {
-                    for (i, (_, value)) in lanes.into_iter().enumerate() {
-                        store_wide_avx2(out_ptr.add(i * 24), value);
-                    }
-                    in_ptr = in_ptr.add(128);
-                    out_ptr = out_ptr.add(96);
+                for (i, (_, value)) in lanes.into_iter().enumerate() {
+                    store(done + i, value);
                 }
-                done_16 += 8;
+                done += 4;
             }
         }
-        for _ in done_16 / 2..wide_32 {
-            // SAFETY: `done_16 + 2 <= chunks_16` guarantees 32 readable bytes at `in_ptr`.
-            let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
-            let Some(shuf) = decode(v) else {
-                return (done_16, true);
-            };
-            // SAFETY: `done_16 / 2 < wide_32 <= chunks_32` guarantees `done_16 + 2 <= chunks_16`
-            // and `done_16 * 12 + 28 <= out_len`, in-place writes lag behind `in_ptr`, and
-            // advancing `in_ptr`/`out_ptr` by 32 and 24 bytes stays within both buffers.
-            unsafe {
-                store_wide_avx2(out_ptr, shuf);
-                in_ptr = in_ptr.add(32);
-                out_ptr = out_ptr.add(24);
+        while done < wide_32 {
+            if decode_wide(done).is_none() {
+                return (done * 2, true);
             }
-            done_16 += 2;
+            done += 1;
         }
-
+        done_16 = done * 2;
         if wide_32 < chunks_32 {
-            // SAFETY: `done_16 + 2 <= chunks_16` guarantees 32 readable bytes at `in_ptr`.
-            let v = unsafe { _mm256_loadu_si256(in_ptr.cast()) };
+            // SAFETY: There is one full 32-byte block left.
+            let v = unsafe { _mm256_loadu_si256(in_ptr.add(done * 32).cast()) };
             let Some(shuf) = decode(v) else {
                 return (done_16, true);
             };
             let lane_perm = _mm256_setr_epi32(0, 1, 2, 4, 5, 6, 3, 7);
             let res = _mm256_permutevar8x32_epi32(shuf, lane_perm);
-            // SAFETY: `done_16 + 2 <= chunks_16` guarantees 24 writable bytes at `out_ptr`,
-            // in-place writes lag behind `in_ptr`, and advancing `in_ptr`/`out_ptr` by 32 and 24
-            // bytes stays within both buffers.
-            unsafe {
-                store_24_avx2(out_ptr, res);
-                in_ptr = in_ptr.add(32);
-                out_ptr = out_ptr.add(24);
-            }
+            // SAFETY: The load precedes this exact 24-byte store.
+            unsafe { store_24_avx2(out_ptr.add(done * 24), res) };
             done_16 += 2;
         }
     }
 
-    let mut had_invalid = false;
     if done_16 < chunks_16 {
-        let mask_0f = _mm_set1_epi8(0x0f);
-        let mul_0140 = _mm_set1_epi32(0x0140_0140);
-        let mul_0001_1000 = _mm_set1_epi32(0x0001_1000);
-        let zero = _mm_setzero_si128();
-        // SAFETY: `done_16 < chunks_16` guarantees 16 readable bytes at `in_ptr`.
-        let v = unsafe { _mm_loadu_si128(in_ptr.cast()) };
-        if let Some(res) = decode_chunk_16::<URL_SAFE_ALPHABET>(
-            v,
-            hi_128,
-            lo_128,
-            roll_128,
-            shuf_128,
-            spec_ch_128,
-            spec_adj_128,
-            mask_0f,
-            mul_0140,
-            mul_0001_1000,
-            zero,
-        ) {
-            // SAFETY: `done_16 < chunks_16` guarantees 12 writable bytes at `out_ptr` (and 16 when
-            // `spare >= 16`), this chunk's input was already loaded, and AVX2
-            // implies SSSE3.
-            unsafe {
-                if spare >= 16 {
-                    _mm_storeu_si128(out_ptr.cast(), res);
-                } else {
-                    store_12_ssse3(out_ptr, res);
-                }
-            }
-            done_16 += 1;
-        } else {
-            had_invalid = true;
-        }
+        // SAFETY: There is one final 16-byte block and at least 12 writable bytes.
+        let v = unsafe { _mm_loadu_si128(in_ptr.add(done_16 * 16).cast()) };
+        let Some(res) = decode_chunk_16::<URL_SAFE_ALPHABET>(v) else {
+            return (done_16, true);
+        };
+        // SAFETY: The final block has been read and only 12 output bytes are needed.
+        unsafe { store_12_ssse3(out_ptr.add(done_16 * 12), res) };
+        done_16 += 1;
     }
-    (done_16, had_invalid)
+    (done_16, false)
 }

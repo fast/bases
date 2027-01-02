@@ -41,9 +41,14 @@ pub const LO_MASK_URL: [u8; 16] = [
     0x1a, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1e, 0x1c, 0x04, 0x04, 0x05, 0x04, 0x0c,
 ];
 
+#[inline]
+const fn select_alphabet(url_safe: bool) -> &'static [u8; 64] {
+    if url_safe { URL_SAFE } else { STANDARD }
+}
+
 const fn make_decode_luts(url_safe: bool) -> [[i32; 256]; 4] {
     let mut luts = [[-1_i32; 256]; 4];
-    let alphabet = if url_safe { URL_SAFE } else { STANDARD };
+    let alphabet = select_alphabet(url_safe);
     let mut idx = 0;
     while idx < 64 {
         let byte = alphabet[idx] as usize;
@@ -59,7 +64,7 @@ const fn make_decode_luts(url_safe: bool) -> [[i32; 256]; 4] {
 
 const fn make_decode_byte_lut(url_safe: bool) -> [u8; 256] {
     let mut lut = [INVALID_SYMBOL; 256];
-    let alphabet = if url_safe { URL_SAFE } else { STANDARD };
+    let alphabet = select_alphabet(url_safe);
     let mut idx = 0;
     while idx < 64 {
         lut[alphabet[idx] as usize] = idx as u8;
@@ -189,7 +194,7 @@ pub fn encode<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
     assert!(output.len() >= required, "output buffer too small");
 
     if input.len() < 3 {
-        return encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, 0, 0);
+        return encode_tail::<URL_SAFE_ALPHABET, PADDED>(input, output);
     }
     if input.len() == 3 {
         return encode_quantum::<URL_SAFE_ALPHABET>(input, output);
@@ -197,77 +202,40 @@ pub fn encode<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
     if input.len() < 12 {
         return encode_short::<URL_SAFE_ALPHABET, PADDED>(input, output);
     }
-    let (input_index, output_index) = arch::encode::<URL_SAFE_ALPHABET>(input, output);
-    let remaining = input.len() - input_index;
-    if PADDED && remaining <= 2 {
-        if remaining == 0 {
-            return output_index;
-        }
-        let alphabet = if URL_SAFE_ALPHABET {
-            URL_SAFE
-        } else {
-            STANDARD
-        };
-        // Align the final one or two bytes and zero the unused bits.
-        let word = u16::from_be_bytes(
-            *input
-                .last_chunk::<2>()
-                .expect("input has at least four bytes"),
-        ) << ((2 - remaining) * 8);
-        let [a, b, c, _] = encode_quantum_3(alphabet, u32::from(word) << 8);
-        let values = [a, b, if remaining == 2 { c } else { b'=' }, b'='];
-        backend::write_bytes(&mut output[output_index..], values);
-        return output_index + 4;
+    let (consumed, written) = arch::encode::<URL_SAFE_ALPHABET>(input, output);
+    if input.len() - consumed < 3 {
+        return written
+            + encode_tail::<URL_SAFE_ALPHABET, PADDED>(&input[consumed..], &mut output[written..]);
     }
-    encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, input_index, output_index)
+    encode_scalar_from::<URL_SAFE_ALPHABET, PADDED>(input, output, consumed, written)
 }
 
+/// Encode up to three complete groups without entering the bulk loop.
 #[inline(never)]
 fn encode_short<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> usize {
-    let alphabet = if URL_SAFE_ALPHABET {
-        URL_SAFE
+    let alphabet = select_alphabet(URL_SAFE_ALPHABET);
+    // Use one byte of lookahead for the first group. Later loads include
+    // the preceding byte, which encode_quantum_3 ignores.
+    let first = u32::from_be_bytes(*input.first_chunk().expect("at least four bytes")) >> 8;
+    backend::write_bytes(output, encode_quantum_3(alphabet, first));
+    let (consumed, written) = if input.len() < 6 {
+        (3, 4)
     } else {
-        STANDARD
-    };
-    let n = input.len();
-    // The first word includes one byte of lookahead. Later words include one preceding byte.
-    let word = u32::from_be_bytes(*input.first_chunk::<4>().expect("four bytes")) >> 8;
-    backend::write_bytes(output, encode_quantum_3(alphabet, word));
-    let mut offset = 3;
-    let mut written = 4;
-    if n >= 6 {
-        let w =
-            u32::from_be_bytes(*input[2..].first_chunk::<4>().expect("four bytes")) & 0x00ff_ffff;
-        backend::write_bytes(&mut output[4..], encode_quantum_3(alphabet, w));
-        (offset, written) = (6, 8);
-        if n >= 9 {
-            let w = u32::from_be_bytes(*input[5..].first_chunk::<4>().expect("four bytes"))
-                & 0x00ff_ffff;
-            backend::write_bytes(&mut output[8..], encode_quantum_3(alphabet, w));
-            (offset, written) = (9, 12);
+        let second = u32::from_be_bytes(*input[2..].first_chunk().expect("two complete groups"));
+        backend::write_bytes(&mut output[4..], encode_quantum_3(alphabet, second));
+        if input.len() < 9 {
+            (6, 8)
+        } else {
+            let third =
+                u32::from_be_bytes(*input[5..].first_chunk().expect("three complete groups"));
+            backend::write_bytes(&mut output[8..], encode_quantum_3(alphabet, third));
+            (9, 12)
         }
-    }
-    if offset == n {
-        return written;
-    }
-    let extra = n - offset;
-    let w = u16::from_be_bytes(*input.last_chunk::<2>().expect("two bytes")) << (8 * (2 - extra));
-    let [a, b, c, _] = encode_quantum_3(alphabet, u32::from(w) << 8);
-    if PADDED {
-        backend::write_bytes(
-            &mut output[written..],
-            [a, b, if extra == 1 { b'=' } else { c }, b'='],
-        );
-        return written + 4;
-    }
-    backend::write_bytes(&mut output[written..], [a, b]);
-    if extra == 2 {
-        output[written + 2].write(c);
-    }
-    written + 1 + extra
+    };
+    written + encode_tail::<URL_SAFE_ALPHABET, PADDED>(&input[consumed..], &mut output[written..])
 }
 
 /// Encodes a single 3-byte Base64 quantum into `output`.
@@ -278,11 +246,7 @@ pub fn encode_quantum<const URL_SAFE_ALPHABET: bool>(
 ) -> usize {
     let s: &[u8; 3] = input.try_into().expect("3-byte slice fits in [u8; 3]");
     debug_assert!(output.len() >= 4);
-    let alphabet = if URL_SAFE_ALPHABET {
-        URL_SAFE
-    } else {
-        STANDARD
-    };
+    let alphabet = select_alphabet(URL_SAFE_ALPHABET);
     let w = u32::from_be_bytes([0, s[0], s[1], s[2]]);
     backend::write_bytes(output, encode_quantum_3(alphabet, w));
     4
@@ -450,18 +414,14 @@ fn encode_quantum_3(alphabet: &[u8; 64], w: u32) -> [u8; 4] {
     ]
 }
 
-#[inline(always)]
+#[inline(never)]
 fn encode_scalar_from<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
     input: &[u8],
     output: &mut [MaybeUninit<u8>],
     mut input_index: usize,
     mut output_index: usize,
 ) -> usize {
-    let alphabet = if URL_SAFE_ALPHABET {
-        URL_SAFE
-    } else {
-        STANDARD
-    };
+    let alphabet = select_alphabet(URL_SAFE_ALPHABET);
 
     // Read eight available bytes, but encode six so the load stays within the input.
     while input_index + 8 <= input.len() {
@@ -494,33 +454,40 @@ fn encode_scalar_from<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
         output_index += 4;
     }
 
-    match &input[input_index..] {
-        [first] => {
-            output[output_index].write(alphabet[usize::from(first >> 2)]);
-            output[output_index + 1].write(alphabet[usize::from((first << 4) & 0x3f)]);
-            output_index += 2;
-            if PADDED {
-                output[output_index].write(b'=');
-                output[output_index + 1].write(b'=');
-                output_index += 2;
-            }
-        }
-        [first, second] => {
-            output[output_index].write(alphabet[usize::from(first >> 2)]);
-            output[output_index + 1]
-                .write(alphabet[usize::from(((first << 4) | (second >> 4)) & 0x3f)]);
-            output[output_index + 2].write(alphabet[usize::from((second << 2) & 0x3f)]);
-            output_index += 3;
-            if PADDED {
-                output[output_index].write(b'=');
-                output_index += 1;
-            }
-        }
-        [] => {}
-        _ => unreachable!(),
-    }
-
     output_index
+        + encode_tail::<URL_SAFE_ALPHABET, PADDED>(
+            &input[input_index..],
+            &mut output[output_index..],
+        )
+}
+
+#[inline]
+fn encode_tail<const URL_SAFE_ALPHABET: bool, const PADDED: bool>(
+    input: &[u8],
+    output: &mut [MaybeUninit<u8>],
+) -> usize {
+    let alphabet = select_alphabet(URL_SAFE_ALPHABET);
+    // Zero unused bits in the last one or two bytes.
+    let word = match *input {
+        [] => return 0,
+        [a] => [0, a, 0, 0],
+        [a, b] => [0, a, b, 0],
+        _ => unreachable!(),
+    };
+    let [a, b, c, _] = encode_quantum_3(alphabet, u32::from_be_bytes(word));
+    if PADDED {
+        backend::write_bytes(
+            output,
+            [a, b, if input.len() == 1 { b'=' } else { c }, b'='],
+        );
+        4
+    } else if input.len() == 1 {
+        backend::write_bytes(output, [a, b]);
+        2
+    } else {
+        backend::write_bytes(output, [a, b, c]);
+        3
+    }
 }
 
 #[inline]
