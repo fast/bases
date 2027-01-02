@@ -82,6 +82,29 @@ fn rejects_bytes_outside_the_alphabet() {
 }
 
 #[test]
+fn bulk_decoding_reports_the_first_invalid_byte() {
+    fn check<C: bases::Codec>() {
+        let mut output = vec![0; C::max_decoded_len(512)];
+        for index in 0..480 {
+            let mut input = [b'A'; 512];
+            input[index] = b'!';
+            input[index + 32] = 0xff;
+            let expected = DecodeError::InvalidByte { index, byte: b'!' };
+            assert_eq!(
+                C::decode_into(input, &mut output),
+                Err(DecodeSliceError::Decode(expected))
+            );
+            assert_eq!(C::decode_in_place(&mut input), Err(expected));
+        }
+    }
+    check::<Base16Upper>();
+    check::<Base32>();
+    check::<Base32HexUnpadded>();
+    check::<Base64>();
+    check::<Base64Url>();
+}
+
+#[test]
 fn strict_profiles_reject_whitespace_nul_and_visual_aliases() {
     for &byte in b"\r\n \t\0" {
         let input = [b'Z', byte, b'9', b'v'];
