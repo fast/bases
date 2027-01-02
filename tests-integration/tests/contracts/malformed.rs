@@ -124,33 +124,24 @@ pub fn errors<C: Codec>(reference: &Encoding) {
         assert_error::<C>(&bad, DecodeError::InvalidByte { index, byte: b'!' });
     }
 
-    // Exercise aligned and unaligned SIMD bulk batches: an earlier error in a failing batch must
-    // win over a later invalid symbol or non-canonical tail.
-    let bulk = reference.encode(&payload(301));
-    let bulk_data_len = bulk.trim_end_matches('=').len();
-    for offset in [0, 1, 15, 31] {
-        let mut storage = vec![0xff; offset + bulk.len() + 32];
-        let slice = &mut storage[offset..offset + bulk.len()];
-        slice.copy_from_slice(bulk.as_bytes());
-        for first in [0, 71, 200, bulk_data_len - 2] {
-            let saved_first = slice[first];
-            let saved_last = slice[bulk_data_len - 1];
-            slice[first] = b'!';
-            slice[bulk_data_len - 1] = 0xff;
-            assert_eq!(
-                C::validate(&*slice),
-                Err(DecodeError::InvalidByte {
-                    index: first,
-                    byte: b'!',
-                })
-            );
-            slice[first] = saved_first;
-            slice[bulk_data_len - 1] = saved_last;
-        }
-    }
-
     let spec = reference.specification();
     let bits = reference.bit_width();
+    // Encode 512 symbols without padding. Place the second error one AVX2 vector later.
+    let mut bulk = reference.encode(&payload(64 * bits)).into_bytes();
+    if !spec.translate.from.is_empty() {
+        for [upper, lower] in bulk.as_chunks_mut::<2>().0 {
+            upper.make_ascii_uppercase();
+            lower.make_ascii_lowercase();
+        }
+    }
+    assert_bulk_errors::<C>(&bulk, (0..bulk.len() - 32).map(|i| (i, i + 32)));
+
+    // An earlier error must also win over an invalid final data symbol.
+    let tail = reference.encode(&payload(301));
+    let last = tail.trim_end_matches('=').len() - 1;
+    let first = [0, 71, 200, last - 1];
+    assert_bulk_errors::<C>(tail.as_bytes(), first.into_iter().map(|i| (i, last)));
+
     for len in [1, 2, 3, 4, 5, 301] {
         let wire = reference.encode(&payload(len));
         let data_len = wire.trim_end_matches('=').len();
@@ -177,6 +168,26 @@ pub fn errors<C: Codec>(reference: &Encoding) {
         let index = padded.find('=').unwrap();
         let joined = format!("{padded}{}", reference.encode(b"foobar"));
         assert_error::<C>(joined.as_bytes(), DecodeError::InvalidPadding { index });
+    }
+}
+
+fn assert_bulk_errors<C: Codec>(wire: &[u8], positions: impl Iterator<Item = (usize, usize)>) {
+    let mut output = vec![0; C::max_decoded_len(wire.len())];
+    let mut storage = vec![0xff; wire.len() + 64];
+    for (index, later) in positions {
+        let expected = DecodeError::InvalidByte { index, byte: b'!' };
+        for offset in [0, 1, 15, 31] {
+            let input = &mut storage[offset..offset + wire.len()];
+            input.copy_from_slice(wire);
+            input[index] = b'!';
+            input[later] = 0xff;
+            assert_eq!(C::validate(&*input), Err(expected));
+            assert_eq!(
+                C::decode_into(&*input, &mut output),
+                Err(DecodeSliceError::Decode(expected))
+            );
+            assert_eq!(C::decode_in_place(input), Err(expected));
+        }
     }
 }
 

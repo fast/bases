@@ -18,6 +18,8 @@
 use core::arch::x86 as x86_arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as x86_arch;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use core::array;
 use core::mem::MaybeUninit;
 use core::ptr;
 
@@ -37,7 +39,7 @@ use x86_arch::_mm_loadu_si128;
 use x86_arch::_mm_madd_epi16;
 use x86_arch::_mm_maddubs_epi16;
 use x86_arch::_mm_movemask_epi8;
-use x86_arch::_mm_mulhrs_epi16;
+use x86_arch::_mm_mulhi_epu16;
 use x86_arch::_mm_mullo_epi16;
 use x86_arch::_mm_or_si128;
 use x86_arch::_mm_set1_epi8;
@@ -253,10 +255,13 @@ fn encode_128_consts<const URL_SAFE_ALPHABET: bool>() -> (
 ) {
     let shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     let mask0 = _mm_set1_epi32(0x0FC0_FC00);
-    let mul0 = _mm_set1_epi32(0x0200_0020);
+    // Use powers of two plus one to keep LLVM from replacing PMULHUW with shifts and packing.
+    // After masking, each power-of-two product is a multiple of 2^16, so adding the masked
+    // input changes only the low 16 bits.
+    let mul0 = _mm_set1_epi32(0x0401_0041);
     let mask1 = _mm_set1_epi32(0x003F_03F0);
-    // The masked low word is divisible by 16, so the extra 2^12 term
-    // contributes zero modulo 2^16 and preserves the low product.
+    // Keep PMULLW for the low half too. The mask clears the low four bits,
+    // so multiplying by the extra 2^12 contributes zero modulo 2^16.
     let mul1 = _mm_set1_epi32(0x0100_1010);
     let c51 = _mm_set1_epi8(51);
     let c25 = _mm_set1_epi8(25);
@@ -278,12 +283,7 @@ fn encode_chunk_12<const URL_SAFE_ALPHABET: bool>(raw: __m128i) -> __m128i {
     let (shuf, mask0, mul0, mask1, mul1, c51, c25, offset_lut) =
         encode_128_consts::<URL_SAFE_ALPHABET>();
     let w = _mm_shuffle_epi8(raw, shuf);
-    // The masks make both products exact multiples of 2^15, so rounding
-    // changes nothing. A signed wrap contributes a multiple of 64.
-    let t0 = _mm_and_si128(
-        _mm_mulhrs_epi16(_mm_and_si128(w, mask0), mul0),
-        _mm_set1_epi32(0x003f_003f),
-    );
+    let t0 = _mm_mulhi_epu16(_mm_and_si128(w, mask0), mul0);
     let t1 = _mm_mullo_epi16(_mm_and_si128(w, mask1), mul1);
     let indices = _mm_or_si128(t0, t1);
     let result = _mm_subs_epu8(indices, c51);
@@ -351,13 +351,13 @@ simd_fn! {
                 small(groups - 4);
             }
         } else {
-            let (sh_128, m0_128, _, m1_128, ml1_128, c51_128, c25_128, lut_128) =
+            let (sh_128, m0_128, ml0_128, m1_128, ml1_128, c51_128, c25_128, lut_128) =
                 encode_128_consts::<URL_SAFE_ALPHABET>();
             let low_shuf = _mm_add_epi8(sh_128, _mm_set1_epi8(4));
             let shuf = _mm256_set_m128i(sh_128, low_shuf);
             let edge_shuf = _mm256_set_m128i(low_shuf, sh_128);
             let mask0 = _mm256_set_m128i(m0_128, m0_128);
-            let mul0 = _mm256_set1_epi32(0x0401_0041);
+            let mul0 = _mm256_set_m128i(ml0_128, ml0_128);
             let mask1 = _mm256_set_m128i(m1_128, m1_128);
             let mul1 = _mm256_set_m128i(ml1_128, ml1_128);
             let c51 = _mm256_set_m128i(c51_128, c51_128);
@@ -622,7 +622,7 @@ unsafe fn decode_avx2<const URL_SAFE_ALPHABET: bool, const BATCH: bool>(
             let invalid = |bits| _mm256_testz_si256(bits, bits) == 0;
             while wide_32 - done >= 4 {
                 // Load the whole batch before writing in place.
-                let lanes: [(__m256i, __m256i); 4] = core::array::from_fn(|i| {
+                let lanes: [(__m256i, __m256i); 4] = array::from_fn(|i| {
                     // SAFETY: The batch has only complete vectors.
                     let (allowed, required, value) =
                         unpack(unsafe { _mm256_loadu_si256(in_ptr.add((done + i) * 32).cast()) });

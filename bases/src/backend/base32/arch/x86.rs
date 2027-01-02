@@ -18,6 +18,8 @@
 use core::arch::x86 as x86_arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as x86_arch;
+#[cfg(any(feature = "std", target_feature = "avx2"))]
+use core::array;
 use core::mem::MaybeUninit;
 use core::ptr;
 
@@ -286,8 +288,9 @@ fn encode_128_consts<const EXTENDED_HEX: bool, const UPPERCASE: bool>() -> (
         0x0F80_u16 as i16,
         0x03E0_u16 as i16,
     );
-    // The mask makes each word a multiple of 2^(16 - log2(factor)).
-    // Adding the word to the product cannot change the high word.
+    // Use powers of two plus one to keep LLVM from replacing PMULHUW with shifts and packing.
+    // After masking, each power-of-two product is a multiple of 2^16, so adding the masked
+    // input changes only the low 16 bits.
     let even_mul = _mm_setr_epi16(
         0x0021, 0x0081, 0x0201, 0x0801, 0x0021, 0x0081, 0x0201, 0x0801,
     );
@@ -824,8 +827,7 @@ unsafe fn decode_avx2<
             };
             while block + 4 <= wide_blocks {
                 // Load all four blocks before writing in place.
-                let lanes: [(__m256i, __m256i); 4] =
-                    core::array::from_fn(|i| unpack(load(block + i)));
+                let lanes: [(__m256i, __m256i); 4] = array::from_fn(|i| unpack(load(block + i)));
                 let first = _mm256_or_si256(lanes[0].0, lanes[1].0);
                 let second = _mm256_or_si256(lanes[2].0, lanes[3].0);
                 if invalid(_mm256_or_si256(first, second)) {

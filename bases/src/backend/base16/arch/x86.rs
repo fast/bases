@@ -18,6 +18,7 @@
 use core::arch::x86 as x86_arch;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64 as x86_arch;
+use core::array;
 use core::mem::MaybeUninit;
 
 use x86_arch::__m128i;
@@ -422,7 +423,7 @@ unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
     }
     let mut done = chunks.min(1);
     while chunks - done >= WIDTH {
-        let lanes: [(__m128i, __m128i); WIDTH] = core::array::from_fn(|i| {
+        let lanes: [(__m128i, __m128i); WIDTH] = array::from_fn(|i| {
             let (a, b) = load(done + i);
             (
                 decode_nibbles_128::<UPPERCASE, STRICT_CASE>(a),
@@ -433,7 +434,7 @@ unsafe fn decode_ssse3<const UPPERCASE: bool, const STRICT_CASE: bool>(
             .iter()
             .map(|&(a, b)| _mm_or_si128(a, b))
             .reduce(|a, b| _mm_or_si128(a, b))
-            .unwrap();
+            .expect("a batch contains at least one vector");
         if _mm_movemask_epi8(_mm_adds_epu8(bits, _mm_set1_epi8(112))) != 0 {
             break;
         }
@@ -546,7 +547,7 @@ unsafe fn decode_avx2<const UPPERCASE: bool, const STRICT_CASE: bool>(
     }
     let mut done = chunks.min(1);
     while chunks - done >= WIDTH {
-        let nibs: [(__m256i, __m256i); WIDTH] = core::array::from_fn(|i| {
+        let nibs: [(__m256i, __m256i); WIDTH] = array::from_fn(|i| {
             let (left, right) = load(done + i);
             (
                 decode_nibbles_256::<UPPERCASE, STRICT_CASE>(left),
@@ -557,7 +558,7 @@ unsafe fn decode_avx2<const UPPERCASE: bool, const STRICT_CASE: bool>(
             .iter()
             .map(|&(a, b)| _mm256_or_si256(a, b))
             .reduce(|a, b| _mm256_or_si256(a, b))
-            .unwrap();
+            .expect("a batch contains at least one vector");
         if _mm256_testz_si256(bits, _mm256_set1_epi8(-16)) == 0 {
             break;
         }
