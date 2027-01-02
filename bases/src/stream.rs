@@ -144,14 +144,29 @@ impl<C: Codec> Encoder<C> {
         let input_quantum = C::Profile::INPUT_QUANTUM;
         let encoded_quantum = C::Profile::ENCODED_QUANTUM;
         let out = &mut output[..required];
+        if input_quantum == 1 || self.pending_len == 0 && input.len().is_multiple_of(input_quantum)
+        {
+            let written = if input.len() == input_quantum {
+                C::Profile::encode_quantum_impl(input, codec::as_uninit_slice(out))
+            } else {
+                C::Profile::encode_impl(input, codec::as_uninit_slice(out))
+            };
+            debug_assert_eq!(written, required);
+            #[allow(unsafe_code)]
+            // SAFETY: The backend fills the output with ASCII.
+            return Ok(unsafe { codec::ascii_to_str_mut(out) });
+        }
+
         let mut input_index = 0;
         let mut output_index = 0;
 
         if self.pending_len != 0 {
             let needed = input_quantum - self.pending_len;
             let taken = needed.min(input.len());
-            self.pending[self.pending_len..self.pending_len + taken]
-                .copy_from_slice(&input[..taken]);
+            copy_fragment(
+                &mut self.pending[self.pending_len..self.pending_len + taken],
+                &input[..taken],
+            );
             self.pending_len += taken;
             input_index += taken;
 
@@ -167,7 +182,12 @@ impl<C: Codec> Encoder<C> {
         if self.pending_len == 0 {
             let remaining = &input[input_index..];
             let complete_len = remaining.len() / input_quantum * input_quantum;
-            if complete_len != 0 {
+            if complete_len == input_quantum {
+                output_index += C::Profile::encode_quantum_impl(
+                    &remaining[..complete_len],
+                    codec::as_uninit_slice(&mut out[output_index..]),
+                );
+            } else if complete_len != 0 {
                 output_index += C::Profile::encode_impl(
                     &remaining[..complete_len],
                     codec::as_uninit_slice(&mut out[output_index..]),
@@ -175,7 +195,7 @@ impl<C: Codec> Encoder<C> {
             }
 
             let trailing = &remaining[complete_len..];
-            self.pending[..trailing.len()].copy_from_slice(trailing);
+            copy_fragment(&mut self.pending[..trailing.len()], trailing);
             self.pending_len = trailing.len();
         }
 
@@ -350,6 +370,48 @@ impl<C: Codec> Decoder<C> {
         let process_len = combined_len / encoded_quantum * encoded_quantum;
         let pending_offset = self.pending_offset();
 
+        // A partial quantum cannot produce output or report a decoding error yet.
+        if process_len == 0 {
+            copy_fragment(&mut self.pending[self.pending_len..combined_len], input);
+            self.pending_len = combined_len;
+            self.total_input_len = total_input_len;
+            return Ok(&mut output[..0]);
+        }
+
+        // With no carry or terminal padding, every group has the same decoded length.
+        if self.pending_len == 0
+            && input.len().is_multiple_of(encoded_quantum)
+            && (matches!(C::Profile::DECODE_PADDING, DecodePadding::Forbidden)
+                || input.last() != Some(&b'='))
+        {
+            let required = input.len() / encoded_quantum * C::Profile::INPUT_QUANTUM;
+            if output.len() < required {
+                return Err(DecodeSliceError::OutputTooSmall {
+                    required,
+                    available: output.len(),
+                });
+            }
+            let out = &mut output[..required];
+            let written = if input.len() == encoded_quantum {
+                C::Profile::decode_quantum_impl(input, codec::as_uninit_slice(out))
+            } else {
+                C::Profile::decode_with_plan_impl(
+                    input,
+                    DecodePlan {
+                        required,
+                        data_len: input.len(),
+                        complete_len: input.len(),
+                        padding: 0,
+                    },
+                    codec::as_uninit_slice(out),
+                )
+            }
+            .map_err(|error| adjust_decode_error(error, self.total_input_len, total_input_len))?;
+            self.total_input_len = total_input_len;
+            debug_assert_eq!(written, required);
+            return Ok(out);
+        }
+
         let (padding, padding_reduction, padding_index) = match C::Profile::DECODE_PADDING {
             DecodePadding::Forbidden => (0, 0, None),
             DecodePadding::Required | DecodePadding::Optional => analyze_padding::<C>(
@@ -381,7 +443,10 @@ impl<C: Codec> Decoder<C> {
         if pending_len != 0 {
             let needed = encoded_quantum - pending_len;
             let taken = needed.min(input.len());
-            pending[pending_len..pending_len + taken].copy_from_slice(&input[..taken]);
+            copy_fragment(
+                &mut pending[pending_len..pending_len + taken],
+                &input[..taken],
+            );
             pending_len += taken;
             input_index += taken;
 
@@ -439,7 +504,7 @@ impl<C: Codec> Decoder<C> {
             }
 
             let trailing = &remaining[complete_len..];
-            pending[..trailing.len()].copy_from_slice(trailing);
+            copy_fragment(&mut pending[..trailing.len()], trailing);
             pending_len = trailing.len();
         }
 
@@ -493,6 +558,22 @@ impl<C: Codec> Default for Decoder<C> {
     }
 }
 
+// Stream fragments have at most seven bytes. Keep these short copies inline.
+#[inline(always)]
+fn copy_fragment(output: &mut [u8], input: &[u8]) {
+    match input.len() {
+        0 => {}
+        1 => output[..1].copy_from_slice(&input[..1]),
+        2 => output[..2].copy_from_slice(&input[..2]),
+        3 => output[..3].copy_from_slice(&input[..3]),
+        4 => output[..4].copy_from_slice(&input[..4]),
+        5 => output[..5].copy_from_slice(&input[..5]),
+        6 => output[..6].copy_from_slice(&input[..6]),
+        7 => output[..7].copy_from_slice(&input[..7]),
+        _ => output.copy_from_slice(input),
+    }
+}
+
 fn analyze_padding<C: Codec>(
     pending: &[u8],
     input: &[u8],
@@ -501,9 +582,7 @@ fn analyze_padding<C: Codec>(
 ) -> Result<(usize, usize, Option<usize>), DecodeError> {
     let combined_len = pending.len() + input.len();
 
-    if process_len == 0 {
-        return Ok((0, 0, None));
-    }
+    debug_assert_ne!(process_len, 0);
 
     let reject_padding = |start: usize| {
         let mut quantum = start..start + C::Profile::ENCODED_QUANTUM;
